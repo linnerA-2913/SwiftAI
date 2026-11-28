@@ -439,6 +439,8 @@ struct QwenWebClient: ChatClient {
         var sawFinish = false
         var gotFirstFrame = false
         var gotFirstContent = false
+        /// 最近一次产出正文的时刻：连接活着但正文不再增长时用来收尾。
+        var lastBodyAt = Date()
         /// 最近一次看到的阶段。千问有些帧不带 phase，缺省时应沿用上一个，
         /// 否则「检索中」的文本会被当成正文（这就是思考被污染进回答的来源）。
         var lastPhase = ""
@@ -495,6 +497,8 @@ struct QwenWebClient: ChatClient {
         }
 
         func consume(_ object: [String: Any], status: Int) throws {
+            // 任何一帧都算「服务端还活着」（含检索/思考帧），供看门狗判断是否真卡死。
+            StreamHeartbeat.shared.touch()
             if !gotFirstFrame {
                 gotFirstFrame = true
                 mark("首个 SSE 帧")
@@ -574,6 +578,7 @@ struct QwenWebClient: ChatClient {
                 }
                 closeThinking()
                 got = true
+                lastBodyAt = Date()
                 continuation.yield(content)
             }
         }
@@ -640,6 +645,12 @@ struct QwenWebClient: ChatClient {
                 guard let object = SSE.jsonObject(payloadText) else { continue }
                 try consume(object, status: http.statusCode)
                 if sawFinish { break }
+                // 联网搜索时千问会一直推 content 为空的心跳帧、从不发 finished：
+                // 正文已经 25 秒没长过就当作结束，别让界面永远转圈。
+                if gotFirstContent, Date().timeIntervalSince(lastBodyAt) > 25 {
+                    mark("正文静默 25s，主动收尾")
+                    break
+                }
             }
 
         case .bridge:
@@ -662,6 +673,10 @@ struct QwenWebClient: ChatClient {
                 guard let object = SSE.jsonObject(event.data) else { continue }
                 try consume(object, status: 200)
                 if sawFinish { break }
+                if gotFirstContent, Date().timeIntervalSince(lastBodyAt) > 25 {
+                    mark("正文静默 25s，主动收尾")
+                    break
+                }
             }
         }
 

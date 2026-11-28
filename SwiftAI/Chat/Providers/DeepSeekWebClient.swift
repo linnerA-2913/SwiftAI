@@ -281,8 +281,13 @@ struct DeepSeekWebClient: ChatClient {
 
         var got = false
         var collector = SearchReferenceCollector()
+        /// 最近一次真正产出内容的时刻。用来识别「连接还活着、心跳还在来，
+        /// 但正文再也不长了」——联网搜索里这种情况会把界面永远挂在生成中。
+        var lastOutputAt = Date()
 
         func consume(event: String?, data: String, status: Int) throws {
+            // 任何一帧都算「服务端还活着」，哪怕这一帧只是搜索进度 / 思考碎片。
+            StreamHeartbeat.shared.touch()
             guard let object = SSE.jsonObject(data) else { return }
             let deltas = parser.handle(event: event, json: object)
             if let failure = parser.failure {
@@ -295,6 +300,7 @@ struct DeepSeekWebClient: ChatClient {
             }
             for delta in deltas where !delta.isEmpty {
                 got = true
+                lastOutputAt = Date()
                 continuation.yield(delta)
             }
         }
@@ -340,6 +346,11 @@ struct DeepSeekWebClient: ChatClient {
                 if payload == "[DONE]" { break }
                 try consume(event: eventName, data: payload, status: status)
                 eventName = nil
+                // 连接没断、但内容已经 30 秒没长过：当作结束，保留已收到的部分。
+                if got, Date().timeIntervalSince(lastOutputAt) > 30 {
+                    Perf.log("[deepseek] 正文静默 30s，主动收尾")
+                    break
+                }
             }
 
         case .bridge:

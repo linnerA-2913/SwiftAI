@@ -19,9 +19,6 @@ final class WebBridge: NSObject {
 
     static let shared = WebBridge()
 
-    /// 请求超时。
-    private static let timeout: TimeInterval = 90
-
     private var window: NSWindow?
     private var webView: WKWebView?
     private var readyOrigin: String?
@@ -35,6 +32,14 @@ final class WebBridge: NSObject {
     /// 千问 v2 发完正文后可能不关流（只推空心跳帧），JS 的 reader 永远不 done。
     /// 出了正文后若长时间没有新的正文，就主动收尾，避免界面一直转圈。
     private var silenceTimers: [String: DispatchWorkItem] = [:]
+    /// 「多久没有收到数据」计时器：每次 feed 到数据都会重置。
+    /// 以前这里是一个 90 秒的**总时长**上限，联网搜索的回答（检索 + 长文）经常超过它，
+    /// 会被半路掐断——看起来就是「搜索时回答卡住/断掉」。
+    private var progressTimers: [String: DispatchWorkItem] = [:]
+    /// 首个字节的等待上限（建连 + 服务端排队）。
+    private static let firstByteTimeout: TimeInterval = 75
+    /// 已经出过数据之后，允许的最长静默。
+    private static let idleTimeout: TimeInterval = 40
     private lazy var sseDumpPath: String? = {
         guard let p = Diag.value("SWIFTAI_SSE_DUMP"), !p.isEmpty else { return nil }
         return p
@@ -227,13 +232,12 @@ final class WebBridge: NSObject {
             }
         }
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + Self.timeout) { [weak self] in
-            self?.fail(id: id, message: "浏览器通道超时（\(Int(Self.timeout)) 秒）")
-        }
+        armProgressTimer(id: id, seconds: Self.firstByteTimeout, label: "首个响应")
     }
 
     private func finish(id: String, cancelOnly: Bool = false) {
         cancelSilenceTimer(id: id)
+        cancelProgressTimer(id: id)
         if cancelOnly {
             continuations[id]?.finish()
         }
@@ -243,10 +247,38 @@ final class WebBridge: NSObject {
 
     private func fail(id: String, message: String) {
         cancelSilenceTimer(id: id)
+        cancelProgressTimer(id: id)
         guard let continuation = continuations[id] else { return }
         continuations[id] = nil
         buffers[id] = nil
         continuation.finish(throwing: ChatError.server(status: -1, message: message))
+    }
+
+    /// 网页进程没了之后的统一善后：所有在途请求立刻失败（而不是等 90 秒超时），
+    /// 并把通道标记为未就绪，下一次请求会重新建 WebView 再试。
+    private func recoverFromProcessTermination(reason: String) {
+        sseDump("PROCESS_TERMINATED", reason)
+
+        let pendingStreams = Array(continuations.keys)
+        for id in pendingStreams {
+            fail(id: id, message: reason + "，本次回复已中断（可重试）")
+        }
+        let pendingTexts = Array(textWaiters.keys)
+        for id in pendingTexts {
+            failText(id: id, message: reason)
+        }
+
+        // 重建通道：旧 webView 已经不可用，留着只会让后续请求继续卡。
+        continuations.removeAll()
+        buffers.removeAll()
+        silenceTimers.removeAll()
+        progressTimers.removeAll()
+        readyOrigin = nil
+        pendingLoads.removeAll()
+        webView = nil
+        window?.orderOut(nil)
+        window = nil
+        Perf.log("[bridge] 网页进程终止：\(reason)，通道已重置")
     }
 
     /// 诊断用：把 SSE 帧原样落盘（只在 SWIFTAI_SSE_DUMP 指定路径时启用）。
@@ -278,6 +310,24 @@ final class WebBridge: NSObject {
         )
     }
 
+    /// 「还有没有数据」计时器。首个字节给 75 秒（建连 + 排队），
+    /// 一旦开始出数据就按 40 秒静默续期——联网搜索的长回答因此不会再被总时长掐断。
+    private func armProgressTimer(id: String, seconds: TimeInterval, label: String = "数据") {
+        progressTimers[id]?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.sseDump("PROGRESS_TIMEOUT", "\(label) \(Int(seconds))s 无数据")
+            self.fail(id: id, message: "浏览器通道 \(Int(seconds)) 秒没有收到数据（\(label)）")
+        }
+        progressTimers[id] = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: item)
+    }
+
+    private func cancelProgressTimer(id: String) {
+        progressTimers[id]?.cancel()
+        progressTimers[id] = nil
+    }
+
     /// 出了正文之后重置静默计时器。千问发完最后一个字后若不关流、只定期推
     /// content:"" 的心跳，reader.read() 永远不返回 done；这里兜底主动结束。
     private func armSilenceTimer(id: String) {
@@ -288,7 +338,8 @@ final class WebBridge: NSObject {
             self.finishStream(id: id)
         }
         silenceTimers[id] = item
-        DispatchQueue.main.asyncAfter(deadline: .now() + 20, execute: item)
+        // 30 秒：Qwen 写长代码块时正文可能停顿十几秒，20 秒会误伤。
+        DispatchQueue.main.asyncAfter(deadline: .now() + 30, execute: item)
     }
 
     private func cancelSilenceTimer(id: String) {
@@ -299,6 +350,7 @@ final class WebBridge: NSObject {
     /// 统一收尾：取消计时器、清理缓冲、结束 continuation。
     private func finishStream(id: String) {
         cancelSilenceTimer(id: id)
+        cancelProgressTimer(id: id)
         guard let continuation = continuations[id] else { return }
         continuations[id] = nil
         buffers[id] = nil
@@ -308,6 +360,8 @@ final class WebBridge: NSObject {
     /// 把累积到的文本切成行，解析成 SSE 事件。
     private func feed(id: String, chunk: String) {
         guard let continuation = continuations[id] else { return }
+        // 有数据就续期：只有真的「不再有任何数据」才算超时。
+        armProgressTimer(id: id, seconds: Self.idleTimeout)
         var buffer = buffers[id] ?? ""
         buffer += chunk
 
@@ -480,5 +534,21 @@ extension WebBridge: WKNavigationDelegate {
         let callbacks = pendingLoads
         pendingLoads.removeAll()
         callbacks.forEach { $0() }
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        let callbacks = pendingLoads
+        pendingLoads.removeAll()
+        callbacks.forEach { $0() }
+    }
+
+    /// 网页进程被系统回收（内存压力、崩溃）。
+    ///
+    /// 现象就是控制台里那串 `Connection with remote prompt field terminated
+    /// (com.apple.ViewBridge.error error 18)`：WKWebView 的渲染进程没了，
+    /// `evaluateJavaScript` 不再回调、`reader.read()` 永远不会返回 done。
+    /// 如果不在这儿收尾，在途的流会一直挂着，界面就一直转圈（「卡住」）。
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        recoverFromProcessTermination(reason: "网页进程被系统回收")
     }
 }

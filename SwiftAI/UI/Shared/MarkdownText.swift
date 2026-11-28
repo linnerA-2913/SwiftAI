@@ -219,11 +219,13 @@ struct MarkdownText: View {
         return cache
     }()
 
-    /// 引用角标：`[1]`、`【1】`、`[1,2]`、`[citation:1]`、`[ref:2]`。
+    /// 引用角标：`[1]`、`【1】`、`[1,2]`、`[citation:1]`、`[ref:2]`、`[reference:0]`。
     /// 排除图片 `![1]` 与 Markdown 链接 `[1](url)`，编号限 1~99 避免误伤 `[2026]`。
+    /// `reference:0` 是模型内部的「无来源」标记，编号 0 不在角标编号里，
+    /// 于是整个标记会被吃掉，不会把 `[reference:0]` 原样漏给用户。
     /// 正则编译一次复用（每帧每段都编译一次是纯开销）。
     private static let citationRegex: NSRegularExpression? = try? NSRegularExpression(
-        pattern: #"(?<!!)(?:\[|【)(?:citation:|cite:|ref:|source:)?\s*(\d{1,2}(?:\s*[,，]\s*\d{1,2})*)\s*(?:\]|】)(?!\()"#
+        pattern: #"(?<!!)(?:\[|【)(?:citation:|reference:|cite:|ref:|source:)?\s*(\d{1,2}(?:\s*[,，]\s*\d{1,2})*)\s*(?:\]|】)(?!\()"#
     )
 
     /// 把一段纯文字按引用角标切开，角标换成上标小胶囊（可点击跳到来源）。

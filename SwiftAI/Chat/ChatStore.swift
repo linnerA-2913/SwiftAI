@@ -29,6 +29,11 @@ final class ChatStore: ObservableObject {
     private let settings = ProviderSettingsStore.shared
     private var streamTask: Task<Void, Never>?
     private var saveTask: Task<Void, Never>?
+    /// 流静默看门狗：负责把「卡死的流」收尾，不让界面永远转圈。
+    private var stallWatchdog: Task<Void, Never>?
+    /// 多久连一个帧都没收到就判定卡死。搜索 / 深度思考阶段虽然没有正文，
+    /// 但帧一直在来（搜索进度、思考碎片），所以不会被这条规则误杀。
+    private static let streamSilenceTimeout: TimeInterval = 45
     /// 待发给模型的图片（messageID → JPEG）。只在内存里，重启即丢。
     private var pendingImages: [UUID: [Data]] = [:]
     /// 生成期间的「App Nap 豁免」：窗口被挡住时系统会把后台任务的调度压到极低，
@@ -223,8 +228,16 @@ final class ChatStore: ObservableObject {
     }
 
     func stopStreaming() {
+        stopStreaming(reason: nil)
+    }
+
+    /// 停止生成。`reason` 非空表示是「被动中断」（超时 / 通道断开），
+    /// 会写进消息末尾，让用户知道这不是回答正常结束。
+    func stopStreaming(reason: String?) {
         streamTask?.cancel()
         streamTask = nil
+        stallWatchdog?.cancel()
+        stallWatchdog = nil
         let streamed = streamBuffer.finish()
         if let streamingMessageID, let index = selectedIndex,
            let messageIndex = conversations[index].messages.firstIndex(where: { $0.id == streamingMessageID }) {
@@ -238,6 +251,16 @@ final class ChatStore: ObservableObject {
             if !streamBuffer.thinking.isEmpty {
                 conversations[index].messages[messageIndex].thinking = streamBuffer.thinking
             }
+            if let reason {
+                let current = conversations[index].messages[messageIndex].text
+                if current.isEmpty {
+                    conversations[index].messages[messageIndex].text = reason
+                    conversations[index].messages[messageIndex].isError = true
+                } else {
+                    conversations[index].messages[messageIndex].text = current + "\n\n[中断] " + reason
+                }
+                lastError = reason
+            }
             if conversations[index].messages[messageIndex].text.isEmpty {
                 conversations[index].messages.remove(at: messageIndex)
             }
@@ -246,6 +269,25 @@ final class ChatStore: ObservableObject {
         isStreaming = false
         endActivity()
         scheduleSave()
+    }
+
+    /// 看门狗：`StreamHeartbeat` 是「每收到一个 SSE 帧就打一次点」，
+    /// 所以它衡量的是「服务端还有没有任何反应」，而不是「有没有正文」。
+    /// 网络黑洞、网页进程被回收、服务端挂住连接不发数据，都会在这里被收尾。
+    private func startStallWatchdog(startedAt: Date) {
+        stallWatchdog?.cancel()
+        stallWatchdog = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(1))
+                guard let self, self.isStreaming else { return }
+                let idle = StreamHeartbeat.shared.idleSeconds(since: startedAt)
+                guard idle >= Self.streamSilenceTimeout else { continue }
+                Perf.log(String(format: "[stall] 静默 %.0fs（已收 %d 帧），判定卡死并收尾",
+                                idle, StreamHeartbeat.shared.frameCount))
+                self.stopStreaming(reason: "服务端 \(Int(idle)) 秒没有任何响应，已自动停止（已收到的内容保留）")
+                return
+            }
+        }
     }
 
     private func beginActivity() {
@@ -296,7 +338,12 @@ final class ChatStore: ObservableObject {
         isStreaming = true
         lastError = nil
         streamBuffer.reset()
+        StreamHeartbeat.shared.reset()
         beginActivity()
+        // 先起看门狗再发请求：万一请求阶段就挂住（建会话 / 拿 PoW / 桥接没响应），
+        // 同样会被收尾，不会出现「点了发送什么都没发生」。
+        let streamStartedAt = Date()
+        startStallWatchdog(startedAt: streamStartedAt)
         Perf.mark("发送-已插入气泡")
 
         let conversationID = conversations[index].id
@@ -359,6 +406,8 @@ final class ChatStore: ObservableObject {
             streamingMessageID = nil
             isStreaming = false
             streamTask = nil
+            stallWatchdog?.cancel()
+            stallWatchdog = nil
             endActivity()
             scheduleSave()
         }
@@ -369,7 +418,11 @@ final class ChatStore: ObservableObject {
         guard let index = conversations.firstIndex(where: { $0.id == conversationID }),
               let messageIndex = conversations[index].messages.firstIndex(where: { $0.id == messageID }) else { return }
 
-        conversations[index].messages[messageIndex].text = streamed
+        // 看门狗可能已经先收尾并写下「[中断] …」；这种情况下不要把那段说明覆盖掉。
+        let existing = conversations[index].messages[messageIndex].text
+        if !existing.contains("[中断]") {
+            conversations[index].messages[messageIndex].text = streamed
+        }
         conversations[index].messages[messageIndex].sources = collectedSources.isEmpty ? nil : collectedSources
         conversations[index].messages[messageIndex].thinking = streamBuffer.thinking.isEmpty ? nil : streamBuffer.thinking
         conversations[index].updatedAt = Date()
@@ -377,11 +430,16 @@ final class ChatStore: ObservableObject {
         if let failure, !(failure is CancellationError) {
             let description = (failure as? LocalizedError)?.errorDescription ?? failure.localizedDescription
             lastError = description
-            if conversations[index].messages[messageIndex].text.isEmpty {
+            let current = conversations[index].messages[messageIndex].text
+            // 看门狗已经写过「[中断] …」时，取消动作会让 URLSession 再抛一个
+            // URLError.cancelled，这里不能再叠一条说明。
+            let alreadyNoted = current.contains("[中断]")
+            let isCancellation = (failure as? URLError)?.code == .cancelled
+            if current.isEmpty {
                 conversations[index].messages[messageIndex].text = description
                 conversations[index].messages[messageIndex].isError = true
-            } else {
-                conversations[index].messages[messageIndex].text += "\n\n[中断] \(description)"
+            } else if !alreadyNoted && !isCancellation {
+                conversations[index].messages[messageIndex].text = current + "\n\n[中断] " + description
             }
         }
 

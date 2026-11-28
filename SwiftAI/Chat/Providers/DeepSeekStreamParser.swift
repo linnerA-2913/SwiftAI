@@ -3,7 +3,12 @@ import Foundation
 // MARK: - SSE 解析
 
 /// DeepSeek 的流是 JSON-Patch 风格：靠 `p`（路径）+ `o`（操作）+ `v`（值）传达增量。
-/// 正文在 `response/fragments/-1/content`（`-1` = 最后一个 fragment）。
+/// 正文落在 `response/fragments/<下标>/content`（`-1` 表示最后一个片段）。
+///
+/// 联网搜索时服务端会「重启一次回答」：检索完成后它把从头到尾的 fragments 整段重发
+/// （`o: "SET"`），其中正文片段可能比上次更长。所以去重不能按「发过正文就不再发」，
+/// 必须**按片段下标记住已发出的字符数，只补发多出来的后缀**——否则搜索一结束，
+/// 界面上的文字就停在那儿不动了（这也正是「只有联网搜索时才卡住」的原因）。
 struct DeepSeekStreamParser {
 
     /// `ready` 事件里的响应消息 ID，续聊时作为 `parent_message_id`。
@@ -13,9 +18,18 @@ struct DeepSeekStreamParser {
 
     private let thinkingEnabled: Bool
     private var currentPath: String?
-    /// 当前 `fragments` 末位元素的类型（THINK / RESPONSE）。
-    /// 关键：思考与正文用的是**同一条**路径，只能靠最近一次快照 / 新增 fragment 的 type 区分。
+
+    /// 片段（按服务端数组下标 / 路径）已经发出的字符数。
+    private var emitted: [String: Int] = [:]
+    /// 片段下标 → 类型（THINK / RESPONSE / TOOL_SEARCH …）。
+    private var types: [Int: String] = [:]
+    /// APPEND 新片段时的下一个下标。
+    private var nextIndex = 0
+
+    /// 最近一次见到的片段类型。思考与正文走同一条路径，只能靠它区分来源。
     private var lastFragmentType = "RESPONSE"
+    /// 最近一次输出过的片段下标：用来判断「同一个片段的类型延续」还是「新片段」。
+    private var lastEmittedIndex: Int?
     private var emittedThinking = false
     private var emittedResponse = false
     private var closedThinking = false
@@ -40,9 +54,6 @@ struct DeepSeekStreamParser {
         if let rawPath = json["p"] as? String {
             let path = rawPath.hasPrefix("/") ? String(rawPath.dropFirst()) : rawPath
             currentPath = path
-            // `o` 是补丁操作：SET 代表「整段重放」（等服务端快照），APPEND 只带新增内容。
-            // 这个区分很关键：SET 必须去重，否则同一段正文/思考会被重放好几遍；
-            // APPEND 绝不能去重，否则后续正文会被整段吞掉。
             let replay = (json["o"] as? String)?.uppercased() == "SET"
             return apply(json["v"], path: path, replay: replay)
         }
@@ -50,31 +61,19 @@ struct DeepSeekStreamParser {
         // 2) 裸值：延续上一个路径继续追加
         if let text = json["v"] as? String {
             guard let path = currentPath else { return [] }
-            return emit(text, path: path, type: lastFragmentType)
+            return emit(text, path: path, replay: false)
         }
 
-        // 3) 快照：{"v": {"response": {..., "fragments": [...]}}}
-        // 快照是**全量重放**：服务端每次都把从头到尾的所有 fragments 再发一遍。
-        // 已经发出过的内容绝不能发第二遍，否则思考会重复进 thinking，
-        // 搜索进度文本还会在正文已开始后被误判成 RESPONSE 灌进消息正文。
+        // 3) 整段快照：{"v": {"response": {..., "fragments": [...]}}}
         if let value = json["v"] as? [String: Any],
            let response = value["response"] as? [String: Any] {
             var output: [String] = []
             if let fragments = response["fragments"] as? [[String: Any]] {
-                for fragment in fragments {
-                    let type = fragment["type"] as? String ?? "RESPONSE"
-                    lastFragmentType = type
-                    guard let content = fragment["content"] as? String, !content.isEmpty else { continue }
-                    if type == "RESPONSE" && emittedResponse { continue }
-                    if type == "THINK" && emittedThinking { continue }
-                    if Self.isToolFragment(type) { continue }
-                    output.append(contentsOf: emit(content, type: type))
+                for (index, fragment) in fragments.enumerated() {
+                    output.append(contentsOf: emitFragment(fragment, index: index, replay: true))
                 }
             } else if let content = response["content"] as? String, !content.isEmpty {
-                lastFragmentType = "RESPONSE"
-                if !emittedResponse {
-                    output.append(contentsOf: emit(content, type: "RESPONSE"))
-                }
+                output.append(contentsOf: emit(content, path: "response/content", type: "RESPONSE", replay: true))
             }
             return output
         }
@@ -82,11 +81,9 @@ struct DeepSeekStreamParser {
         return []
     }
 
-    /// 处理一个补丁的取值：可能是碎片数组、单个碎片对象、补丁操作数组，或纯文本。
-    ///
-    /// 之前只认「碎片数组」和「纯文本」，另外两种形态会掉进空分支——
-    /// 其中 `{"p":"response/fragments/-1","v":{"type":"TOOL_SEARCH"}}` 掉空的后果最严重：
-    /// 碎片类型没更新，紧随其后的搜索进度文本就按上一片的 RESPONSE 类型进了正文。
+    // MARK: - 补丁取值
+
+    /// 处理一个补丁的取值：碎片数组、单个碎片对象、补丁操作数组，或纯文本。
     private mutating func apply(_ value: Any?, path: String, replay: Bool) -> [String] {
         guard let value else { return [] }
 
@@ -100,14 +97,10 @@ struct DeepSeekStreamParser {
                 var output: [String] = []
                 for item in items {
                     guard let dict = item as? [String: Any] else { continue }
-                    // 批量补丁里的路径是**相对**当前路径的（`{"p":"content"}` 指的是
-                    // `response/fragments/-1/content`），必须拼上父路径，否则会被
-                    // isContentPath 判成非正文路径而整段丢掉。
+                    // 批量补丁里的路径是**相对**当前路径的，必须拼上父路径。
                     var sub = (dict["p"] as? String) ?? ""
                     if sub.hasPrefix("/") { sub.removeFirst() }
-                    if sub.hasPrefix("response") || sub.hasPrefix("fragments") {
-                        // 少数实现给的是绝对路径，直接用。
-                    } else {
+                    if !sub.hasPrefix("response") && !sub.hasPrefix("fragments") {
                         sub = path.isEmpty ? sub : path + "/" + sub
                     }
                     output.append(contentsOf: apply(dict["v"], path: sub, replay: replay))
@@ -116,78 +109,116 @@ struct DeepSeekStreamParser {
             }
 
             var output: [String] = []
-            for item in items {
-                guard let fragment = item as? [String: Any] else { continue }
-                var type = fragment["type"] as? String ?? lastFragmentType
-                if let explicit = fragment["type"] as? String { type = explicit }
-                lastFragmentType = type
-                guard !replay || !Self.isToolFragment(type) else { continue }
-                guard let content = fragment["content"] as? String, !content.isEmpty else { continue }
-                if replay, type == "RESPONSE", emittedResponse { continue }
-                if replay, type == "THINK", emittedThinking { continue }
-                output.append(contentsOf: emit(content, type: type))
+            if replay {
+                // 整段重放：下标就是它在数组里的位置。
+                for (index, item) in items.enumerated() {
+                    guard let fragment = item as? [String: Any] else { continue }
+                    output.append(contentsOf: emitFragment(fragment, index: index, replay: true))
+                }
+                nextIndex = max(nextIndex, items.count)
+            } else {
+                for item in items {
+                    guard let fragment = item as? [String: Any] else { continue }
+                    let index = nextIndex
+                    nextIndex += 1
+                    output.append(contentsOf: emitFragment(fragment, index: index, replay: false))
+                }
             }
             return output
         }
 
         if let dict = value as? [String: Any] {
-            // 单碎片对象：先更新类型，再按类型决定这段内容去哪。
-            if let type = dict["type"] as? String { lastFragmentType = type }
-            if Self.isToolFragment(lastFragmentType) { return [] }
+            let index = indexFor(path) ?? max(0, nextIndex - 1)
+            if let type = dict["type"] as? String {
+                types[index] = type
+                lastFragmentType = type
+            }
             if let content = dict["content"] as? String, !content.isEmpty {
-                if replay, lastFragmentType == "RESPONSE", emittedResponse { return [] }
-                if replay, lastFragmentType == "THINK", emittedThinking { return [] }
-                return emit(content, path: path, type: lastFragmentType)
+                return emit(content, path: path, type: types[index] ?? lastFragmentType, replay: replay)
             }
             return []
         }
 
         if let text = value as? String {
-            return emit(text, path: path, type: lastFragmentType)
+            return emit(text, path: path, replay: replay)
         }
 
         return []
     }
 
-    private mutating func emit(_ text: String, path: String = "", type: String? = nil) -> [String] {
+    private mutating func emitFragment(_ fragment: [String: Any], index: Int, replay: Bool) -> [String] {
+        let type = fragment["type"] as? String
+            ?? types[index]
+            ?? lastFragmentType
+        types[index] = type
+        lastFragmentType = type
+        guard let content = fragment["content"] as? String, !content.isEmpty else { return [] }
+        return emit(content, path: "response/fragments/\(index)/content", type: type, replay: replay)
+    }
+
+    // MARK: - 输出
+
+    private mutating func emit(
+        _ text: String,
+        path: String = "",
+        type: String? = nil,
+        replay: Bool = false
+    ) -> [String] {
         guard !text.isEmpty else { return [] }
 
-        var resolvedType = type ?? (path.contains("thinking") ? "THINK" : "RESPONSE")
-        if path.hasSuffix("thinking_content") { resolvedType = "THINK" }
-
-        // 联网搜索时会出现 SEARCH / TOOL_SEARCH / TOOL_OPEN 碎片，其 content 是
-        // 结果 JSON 或中文进度描述（「搜索到 22 个网页后显示…」），都不是回答正文。
-        // 真正的正文总是以新增的 RESPONSE 碎片到来，所以工具碎片的一切文本一律吞掉，
-        // 不给「快照重放/多轮搜索中途」把它们误判成正文留任何通道。
-        if Self.isToolFragment(resolvedType) {
-            return []
+        var resolvedType: String
+        if let type {
+            resolvedType = type
+        } else if path.contains("thinking") || path.hasSuffix("thinking_content") {
+            resolvedType = "THINK"
+        } else if let index = indexFor(path) {
+            // 片段类型只知道「最近一次声明过的那一个」。碰到没声明过的下标，
+            // 默认它是正文（搜索多轮时会直接对显式下标推正文，不带 type）。
+            resolvedType = types[index] ?? (index == lastEmittedIndex ? lastFragmentType : "RESPONSE")
+            types[index] = resolvedType
+        } else {
+            resolvedType = lastFragmentType
         }
+        if let index = indexFor(path) { lastEmittedIndex = index }
+
+        // 联网搜索时的 SEARCH / TOOL_SEARCH / TOOL_OPEN 碎片，其 content 是结果 JSON
+        // 或中文进度描述，都不是回答正文，一律吞掉。
+        if Self.isToolFragment(resolvedType) { return [] }
+
+        // 去重表统一按「片段下标」做键：数组里追加的片段用的是 `f0`、`f1`，
+        // 随后服务端可能改成 `fragments/-1/content` 推同一个片段，两者必须落到同一个键上，
+        // 否则同一段正文会被当成两个片段，重放时又重复一遍。
+        let key: String
+        if let index = indexFor(path) {
+            key = "f\(index)"
+        } else if path.isEmpty {
+            key = "f\(max(0, nextIndex - 1))"
+        } else {
+            key = path
+        }
+        let fresh = Self.newSuffix(text, already: replay, key: key, into: &emitted)
 
         if resolvedType == "THINK" {
             guard thinkingEnabled else { return [] }
-            // 思考不再以引用块混进正文（会污染消息），改用开/关标记随流传输，
-            // 由 StreamingBuffer 分离到 ChatMessage.thinking 单独展示。
+            guard !fresh.isEmpty else { return [] }
             var output: [String] = []
             if !emittedThinking {
                 emittedThinking = true
                 output.append(StreamMarkers.thinkOn)
             }
-            output.append(text)
+            output.append(fresh)
             return output
         }
 
-        let isContentPath = path.isEmpty
-            || path.hasSuffix("fragments/-1/content")
-            || path.hasSuffix("response/content")
-            || path.hasSuffix("fragments")
-        guard isContentPath else { return [] }
-
-        // 最后一道闸：正文还没开始（一个字都没发过）时，任何带工具/检索语气的文本
-        // 都不是回答。服务端偶发把搜索进度塞进 RESPONSE 碎片，这里按内容兜底拦住，
-        // 保证「已搜索到 N 个网页…」这类过程描述永远进不了消息正文。
-        if !emittedResponse, Self.looksLikeSearchProgress(text) {
+        guard isContentPath(path) else {
+            // 非正文路径（例如 thinking_content 之外的字段）直接忽略。
             return []
         }
+
+        // 正文还没开始（一个字都没发过）时，任何带检索语气的文本都不是回答。
+        // 服务端偶发把搜索进度塞进 RESPONSE 碎片，这里按内容兜底拦住。
+        if !emittedResponse, Self.looksLikeSearchProgress(fresh) { return [] }
+        guard !fresh.isEmpty else { return [] }
 
         var output: [String] = []
         if emittedThinking && !closedThinking {
@@ -195,8 +226,56 @@ struct DeepSeekStreamParser {
             output.append(StreamMarkers.thinkOff)
         }
         emittedResponse = true
-        output.append(text)
+        output.append(fresh)
         return output
+    }
+
+    /// 计算这一片里「还没发过」的部分。
+    ///
+    /// - `replay == false`（APPEND 增量）：整段都是新的，直接发，并累加已发长度。
+    /// - `replay == true`（整段重放）：只发超出上次长度的后缀；长度没变就什么都不发。
+    private static func newSuffix(
+        _ content: String,
+        already replay: Bool,
+        key: String,
+        into table: inout [String: Int]
+    ) -> String {
+        if replay {
+            let sent = table[key] ?? 0
+            table[key] = content.count
+            guard content.count > sent else { return "" }
+            return String(content.dropFirst(sent))
+        }
+        table[key, default: 0] += content.count
+        return content
+    }
+
+    // MARK: - 路径工具
+
+    /// 从 `response/fragments/3/content` 里取出片段下标；`-1` 表示最后一个。
+    ///
+    /// 服务端有时不先发 `fragments` 数组、直接对 `-1` 推正文，这时要把「已有一个片段」
+    /// 记进 `nextIndex`，否则后面真正 APPEND 的新片段会拿到同一个下标，两条内容撞键。
+    private mutating func indexFor(_ path: String) -> Int? {
+        guard let range = path.range(of: "fragments/") else { return nil }
+        let tail = path[range.upperBound...]
+        let digits = tail.prefix { $0.isNumber || $0 == "-" }
+        guard !digits.isEmpty, let value = Int(digits) else { return nil }
+        if value < 0 {
+            if nextIndex == 0 { nextIndex = 1 }
+            return max(0, nextIndex - 1)
+        }
+        return value
+    }
+
+    /// 正文路径判定。必须接受**任意下标**（`fragments/3/content`），
+    /// 旧实现只认 `-1`，搜索多轮时服务端改带显式下标，正文就被整段丢掉——
+    /// 表现就是「搜索时看着不动了」。
+    private func isContentPath(_ path: String) -> Bool {
+        if path.isEmpty { return true }
+        if path.hasSuffix("/fragments") || path.hasSuffix("response/fragments") { return true }
+        if path.hasSuffix("/content") || path == "content" { return true }
+        return false
     }
 
     private static func isToolFragment(_ type: String) -> Bool {
