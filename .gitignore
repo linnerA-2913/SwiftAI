@@ -1,0 +1,29 @@
+# macOS
+.DS_Store
+._*
+
+# Xcode
+xcuserdata/
+*.xcuserstate
+DerivedData/
+build/
+*.xcarchive
+*.dSYM
+*.ipa
+
+# SwiftPM
+.build/
+Package.resolved
+
+# 本地诊断产物（对话存档、抓包模板、SSE dump、性能日志等一律不入库）
+*.local.json
+*.local.xcconfig
+/tmp/
+swiftai*.log
+Perf.log
+SSE_DUMP*
+snapshot*.png
+
+# 编辑器
+.vscode/
+.idea/
