@@ -102,7 +102,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 try? await Task.sleep(for: .seconds(2))
                 for window in NSApp.windows where window.isVisible {
                     var lines: [String] = []
-                    func walk(_ view: NSView) {
+                    // 访问 AppKit 视图属性（layer/bounds/isHidden/alphaValue/subviews）
+                    // 必须在主 actor 上；嵌套函数不会自动继承外层 Task 的隔离。
+                    @MainActor func walk(_ view: NSView) {
                         let name = String(describing: type(of: view))
                         if name.contains("Pocket") {
                             // 内层图层的 opacity 才是"系统到底画没画"的直接指标：

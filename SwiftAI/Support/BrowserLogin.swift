@@ -175,7 +175,10 @@ final class BrowserLoginController: NSObject {
     private func startPolling() {
         stopPolling()
         let timer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.harvest() }
+            // 先把 weak self 固化成局部强引用常量，避免并发闭包引用「可变的捕获变量」
+            // （Swift 6 语言模式下会变成编译错误）。
+            guard let self else { return }
+            Task { @MainActor in self.harvest() }
         }
         RunLoop.main.add(timer, forMode: .common)
         pollTimer = timer

@@ -25,7 +25,7 @@ indirect enum MathAtom {
 enum LaTeXParser {
 
     static func parse(_ source: String) -> MathAtom {
-        var chars = Array(source)
+        let chars = Array(source)
         var index = 0
         return .hbox(parseList(chars, &index, terminator: nil))
     }

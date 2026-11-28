@@ -123,6 +123,8 @@ struct MarkdownText: View {
     }
 
     /// 把一段文字里的公式、行内代码切出来，拼成一个可换行的 `Text`。
+    /// macOS 26 起 `Text + Text` 已弃用，改用 `Text("\(a)\(b)")` 插值拼接，
+    /// 被插入的 Text 会保留各自的字体、颜色、基线偏移等样式。
     private func rich(_ string: String, size: CGFloat, caret: Bool = false) -> Text {
         var result = Text("")
         for run in InlineRun.split(string) {
@@ -130,26 +132,25 @@ struct MarkdownText: View {
             case .text(let chunk):
                 // 正文里的 `[1]` / `【1】` / `[citation:1]` 解析成可点的小角标，
                 // 不再是散落在段落里的裸文本。
-                result = result + Self.textWithCitations(chunk, size: size)
+                result = Text("\(result)\(Self.textWithCitations(chunk, size: size))")
             case .code(let chunk):
                 var attributed = AttributedString(chunk)
                 attributed.font = .system(size: size * 0.92, design: .monospaced)
                 attributed.backgroundColor = Color.primary.opacity(0.08)
-                result = result + Text(attributed)
+                result = Text("\(result)\(Text(attributed))")
             case .math(let latex):
                 if let math = MathRenderer.render(latex, fontSize: size, color: .labelColor) {
                     // 图片底边对齐基线，因此要下沉自己的 descent
-                    result = result + Text(Image(nsImage: math.image))
-                        .baselineOffset(-math.descent)
+                    result = Text("\(result)\(Text(Image(nsImage: math.image)).baselineOffset(-math.descent))")
                 } else {
-                    result = result + Text(latex)
+                    result = Text("\(result)\(Text(latex))")
                 }
             }
         }
 
         if caret && showsCaret {
             // 光标并进这段 Text：位置紧贴最后一个字，且随行内公式一起流动
-            result = result + Text("▌").foregroundColor(.accentColor.opacity(caretOn ? 0.95 : 0))
+            result = Text("\(result)\(Text("▌").foregroundColor(.accentColor.opacity(caretOn ? 0.95 : 0)))")
         }
         return result
     }
@@ -186,7 +187,7 @@ struct MarkdownText: View {
             let range = match.range
             if range.location > cursor {
                 let plain = ns.substring(with: NSRange(location: cursor, length: range.location - cursor))
-                result = result + Text(attributed(plain))
+                result = Text("\(result)\(Text(attributed(plain)))")
             }
             let rawNumbers = ns.substring(with: match.range(at: 1))
             let numbers = rawNumbers
@@ -194,12 +195,12 @@ struct MarkdownText: View {
                 .compactMap { Int($0.trimmingCharacters(in: .whitespaces)) }
                 .filter { $0 > 0 }
             for number in numbers {
-                result = result + Text(citation(number, size: size))
+                result = Text("\(result)\(Text(citation(number, size: size)))")
             }
             cursor = range.location + range.length
         }
         if cursor < ns.length {
-            result = result + Text(attributed(ns.substring(from: cursor)))
+            result = Text("\(result)\(Text(attributed(ns.substring(from: cursor))))")
         }
         return result
     }
