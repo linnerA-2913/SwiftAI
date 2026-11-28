@@ -439,7 +439,11 @@ struct QwenWebClient: ChatClient {
         var sawFinish = false
         var gotFirstFrame = false
         var gotFirstContent = false
-        var emittedThinking = false
+        /// 最近一次看到的阶段。千问有些帧不带 phase，缺省时应沿用上一个，
+        /// 否则「检索中」的文本会被当成正文（这就是思考被污染进回答的来源）。
+        var lastPhase = ""
+        /// 思考区是否已经打开（用来配对开/关标记，保证思考永远进思考区）。
+        var thinkingOpen = false
         var collector = SearchReferenceCollector()
         var chatID = (payload["chat_id"] as? String) ?? ""
         let transportName = transport == .direct ? "直连" : "浏览器"
@@ -448,6 +452,27 @@ struct QwenWebClient: ChatClient {
             Perf.log(String(format: "[qwen.t] %@ %@ +%.3fs", transportName, label, Date().timeIntervalSince(startedAt)))
         }
         var frameSeq = 0
+
+        /// 往思考区追加（自动补开标记）。
+        func pushThinking(_ text: String) {
+            guard request.thinking, !text.isEmpty else { return }
+            var out = ""
+            if !thinkingOpen {
+                thinkingOpen = true
+                out += StreamMarkers.thinkOn
+                mark("思考摘要")
+            }
+            out += text
+            got = true
+            continuation.yield(out)
+        }
+
+        /// 关闭思考区（正文开始前必须调用，标记才能配对）。
+        func closeThinking() {
+            guard thinkingOpen else { return }
+            thinkingOpen = false
+            continuation.yield(StreamMarkers.thinkOff)
+        }
 
         /// 诊断：把每帧的 phase/status/正文长度打到 SSE_DUMP（SWIFTAI_STREAM_LOG 下也进 Perf）。
         func dumpFrame(_ object: [String: Any]) {
@@ -520,27 +545,34 @@ struct QwenWebClient: ChatClient {
             }
             if content == nil { content = object["content"] as? String }
             if phase.isEmpty { phase = object["phase"] as? String ?? "" }
-            if phase == "thinking_summary" && !request.thinking { return }
 
-            // 思考开着时，把千问的思考摘要显示出来（与 DS 一致：单独的思考区，不混正文）。
-            // 千问 v2 把思考过程压在 thinking_summary 帧的 extra 里，delta.content 为空；
-            // 不取出来显示，界面就会在服务端「闷头想」的几秒里一个字都没有。
-            if request.thinking, phase == "thinking_summary", !emittedThinking,
-               let choices = object["choices"] as? [[String: Any]],
-               let delta = choices.first?["delta"] as? [String: Any],
-               let extra = delta["extra"] as? [String: Any],
-               let summary = Self.thinkingSummary(from: extra) {
-                emittedThinking = true
-                got = true
-                mark("思考摘要")
-                continuation.yield(StreamMarkers.thinkOn + summary + StreamMarkers.thinkOff)
+            // 缺省 phase 的帧沿用上一个阶段：千问的检索 / 思考帧并不总是带 phase，
+            // 按「不知道就是正文」处理正是之前思考泄漏进回答的原因。
+            if !phase.isEmpty { lastPhase = phase }
+            let stage = phase.isEmpty ? lastPhase : phase
+
+            // 1) 思考摘要：**只进思考区**，一个字都不许落到正文。
+            //    千问在联网检索时会把「检索计划 / 参考了哪些网页」塞在这个阶段。
+            if QwenPhase.isThinking(stage) {
+                guard request.thinking else { return }
+                if let summary = QwenPhase.thinkingSummary(in: object) {
+                    pushThinking(summary)
+                } else if let content, !content.isEmpty {
+                    pushThinking(content)
+                }
+                return
             }
 
-            if let content, !content.isEmpty {
+            // 2) 检索 / 工具调用阶段：结果与过程描述都不是回答，整段丢弃。
+            if QwenPhase.isTool(stage) { return }
+
+            // 3) 真正的回答：只有到这里才允许进正文；先把思考区关掉。
+            if let content, !content.isEmpty, QwenPhase.isAnswer(stage) {
                 if !gotFirstContent {
                     gotFirstContent = true
-                    mark("首个正文字节(phase=\(phase))")
+                    mark("首个正文字节(phase=\(stage))")
                 }
+                closeThinking()
                 got = true
                 continuation.yield(content)
             }
@@ -638,22 +670,6 @@ struct QwenWebClient: ChatClient {
         }
         mark("流结束")
         continuation.finish()
-    }
-
-    /// 千问 v2 的思考摘要结构：
-    /// `extra = { summary_title: { content: ["..."] }, summary_thought: { content: ["..."] } }`
-    /// 每个 content 是字符串数组（可能多段），拼成一段可读文字。
-    private static func thinkingSummary(from extra: [String: Any]) -> String? {
-        var lines: [String] = []
-        for key in ["summary_title", "summary_thought"] {
-            guard let box = extra[key] as? [String: Any],
-                  let pieces = box["content"] as? [String] else { continue }
-            for piece in pieces {
-                let trimmed = piece.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !trimmed.isEmpty { lines.append(trimmed) }
-            }
-        }
-        return lines.isEmpty ? nil : lines.joined(separator: "\n")
     }
 
     /// 把服务端错误翻译成「下一步该做什么」。

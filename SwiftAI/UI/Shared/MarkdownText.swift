@@ -21,30 +21,39 @@ struct MarkdownText: View {
     /// 深度思考的过程文本：单独渲染成可折叠的思考区，不混进正文。
     var thinking: String? = nil
 
-    @LocalState private var caretOn = true
-
     var body: some View {
-        // 每次 body 都重新切块：块级解析是纯字符串扫描，几十 KB 的回复也只是一次线性遍历，
-        // 换来的好处是流式过程中公式/代码块能边收边排，而不是等全部结束才变形。
-        let blocks = MarkdownBlock.parse(text)
-        let hasBody = !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        // 块级解析带缓存：流式里每次增量都会重算 body，但文本没变时（例如光标闪烁、
+        // 悬停、父视图刷新）不该再切一遍块。缓存键就是文本本身，一次 memcmp 的代价。
+        let blocks = MarkdownBlockCache.shared.blocks(for: text)
+        // 不 trim 再判空（那会复制一整段字符串）：扫到第一个非空白就直接返回。
+        let hasBody = text.contains { !$0.isWhitespace }
 
         VStack(alignment: .leading, spacing: 10) {
             // 深度思考区：思考先行到达时也能先显示（正文还在路上时标题显示「正在深度思考…」）。
             if let thinking, !thinking.isEmpty {
                 ThinkBlockView(text: thinking, streaming: showsCaret && !hasBody)
+                    .transition(StreamMotion.insert)
             }
             if hasBody {
-                ForEach(Array(blocks.enumerated()), id: \.offset) { index, block in
-                    view(for: block, isLast: index == blocks.count - 1 && sources.isEmpty)
+                ForEach(blocks) { block in
+                    let isLast = block.id == blocks.count - 1 && sources.isEmpty
+                    view(for: block, isLast: isLast)
+                        // 新块（代码块 / 表格 / 段落）落地时淡入并轻微上浮：
+                        // 已有块不动，所以流式过程中不会整段重排闪烁。
+                        .transition(StreamMotion.insert)
                 }
             }
             // 搜索引用块：来源先于正文到达时也能先显示（流式过程中逐步补齐）。
             if !sources.isEmpty {
                 CitationBlockView(sources: sources)
+                    .transition(StreamMotion.insert)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        // 只在「块的数量」变化时开动画：文本增量不触发过渡，避免每个字都做布局动画。
+        .animation(StreamMotion.spring, value: blocks.count)
+        .animation(StreamMotion.spring, value: sources.count)
+        .animation(StreamMotion.spring, value: thinking?.isEmpty ?? true)
         // 正文里的引用角标是 swiftai-ref://N 链接，点它打开对应的真实网页。
         .environment(\.openURL, OpenURLAction { url in
             guard url.scheme == "swiftai-ref",
@@ -54,14 +63,6 @@ struct MarkdownText: View {
             NSWorkspace.shared.open(link)
             return .handled
         })
-        // .task 在视图消失时自动取消，不会像手写 Task 那样在流结束后残留空转循环
-        .task {
-            guard showsCaret else { return }
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .milliseconds(550))
-                caretOn.toggle()
-            }
-        }
     }
 
     @ViewBuilder
@@ -125,14 +126,28 @@ struct MarkdownText: View {
     /// 把一段文字里的公式、行内代码切出来，拼成一个可换行的 `Text`。
     /// macOS 26 起 `Text + Text` 已弃用，改用 `Text("\(a)\(b)")` 插值拼接，
     /// 被插入的 Text 会保留各自的字体、颜色、基线偏移等样式。
+    ///
+    /// 结果按（字号 + 是否带光标 + 原文）缓存：流式过程中只有最后一段在变，
+    /// 前面的段落每帧重建 `Text` 树纯属浪费——缓存后未变化的段落只剩一次查表。
     private func rich(_ string: String, size: CGFloat, caret: Bool = false) -> Text {
+        // 光标是否真的画出来，也必须是缓存键的一部分，否则「同一条消息先流式后收尾」
+        // 会命中带光标的旧缓存。
+        let wantsCaret = caret && showsCaret
+        let key = "\(Int(size * 10))|\(wantsCaret ? 1 : 0)|\(string)" as NSString
+        if let cached = Self.richCache.object(forKey: key) { return cached.text }
+        let built = Self.buildRich(string, size: size, caret: wantsCaret)
+        Self.richCache.setObject(TextBox(built), forKey: key)
+        return built
+    }
+
+    private static func buildRich(_ string: String, size: CGFloat, caret: Bool) -> Text {
         var result = Text("")
         for run in InlineRun.split(string) {
             switch run {
             case .text(let chunk):
                 // 正文里的 `[1]` / `【1】` / `[citation:1]` 解析成可点的小角标，
                 // 不再是散落在段落里的裸文本。
-                result = Text("\(result)\(Self.textWithCitations(chunk, size: size))")
+                result = Text("\(result)\(textWithCitations(chunk, size: size))")
             case .code(let chunk):
                 var attributed = AttributedString(chunk)
                 attributed.font = .system(size: size * 0.92, design: .monospaced)
@@ -148,14 +163,37 @@ struct MarkdownText: View {
             }
         }
 
-        if caret && showsCaret {
-            // 光标并进这段 Text：位置紧贴最后一个字，且随行内公式一起流动
-            result = Text("\(result)\(Text("▌").foregroundColor(.accentColor.opacity(caretOn ? 0.95 : 0)))")
+        if caret {
+            // 光标并进这段 Text：位置紧贴最后一个字，且随行内公式一起流动。
+            //
+            // 这里**不做闪烁**：闪烁需要每秒改两次状态，而这段 Text 一改就要重新做一次
+            // 整段排版（长回答上很明显）。改由气泡顶部的 PulsingCursor（Core Animation
+            // 直接驱动图层 opacity）负责「还在生成」的动感，正文里的光标保持稳定。
+            result = Text("\(result)\(Text("▌").foregroundColor(.accentColor.opacity(0.9)))")
         }
         return result
     }
 
+    private final class TextBox {
+        let text: Text
+        init(_ text: Text) { self.text = text }
+    }
+
+    private static let richCache: NSCache<NSString, TextBox> = {
+        let cache = NSCache<NSString, TextBox>()
+        cache.countLimit = 512
+        return cache
+    }()
+
+    /// 行内 Markdown → AttributedString，带缓存。
+    ///
+    /// `AttributedString(markdown:)` 会跑完整的行内解析器（正则 + 属性生成），
+    /// 是这段渲染里最贵的一步。流式过程中只有**最后一段**在变，前面的段落每帧重复解析
+    /// 纯属浪费，所以按原文缓存（NSCache 自动按内存压力回收，不用自己管上限）。
     private static func attributed(_ string: String) -> AttributedString {
+        let key = string as NSString
+        if let cached = attributedCache.object(forKey: key) { return cached.value }
+
         // 先净化：流式未闭合的 `**` / 反引号、HTML 标签、转义序列都在这里处理，
         // 解析失败时也不会把裸格式字符 fallback 给用户看。
         let cleaned = MarkdownSanitizer.inline(string)
@@ -164,17 +202,35 @@ struct MarkdownText: View {
             interpretedSyntax: .inlineOnlyPreservingWhitespace,
             failurePolicy: .returnPartiallyParsedIfPossible
         )
-        return (try? AttributedString(markdown: cleaned, options: options)) ?? AttributedString(cleaned)
+        let result = (try? AttributedString(markdown: cleaned, options: options))
+            ?? AttributedString(cleaned)
+        attributedCache.setObject(AttributedBox(result), forKey: key)
+        return result
     }
+
+    private final class AttributedBox {
+        let value: AttributedString
+        init(_ value: AttributedString) { self.value = value }
+    }
+
+    private static let attributedCache: NSCache<NSString, AttributedBox> = {
+        let cache = NSCache<NSString, AttributedBox>()
+        cache.countLimit = 512
+        return cache
+    }()
 
     /// 引用角标：`[1]`、`【1】`、`[1,2]`、`[citation:1]`、`[ref:2]`。
     /// 排除图片 `![1]` 与 Markdown 链接 `[1](url)`，编号限 1~99 避免误伤 `[2026]`。
-    private static let citationPattern =
-        #"(?<!!)(?:\[|【)(?:citation:|cite:|ref:|source:)?\s*(\d{1,2}(?:\s*[,，]\s*\d{1,2})*)\s*(?:\]|】)(?!\()"#
+    /// 正则编译一次复用（每帧每段都编译一次是纯开销）。
+    private static let citationRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"(?<!!)(?:\[|【)(?:citation:|cite:|ref:|source:)?\s*(\d{1,2}(?:\s*[,，]\s*\d{1,2})*)\s*(?:\]|】)(?!\()"#
+    )
 
     /// 把一段纯文字按引用角标切开，角标换成上标小胶囊（可点击跳到来源）。
     private static func textWithCitations(_ string: String, size: CGFloat) -> Text {
-        guard let regex = try? NSRegularExpression(pattern: citationPattern) else {
+        // 没有 `[` / `【` 就不必进正则（正文大多数段落如此）。
+        guard string.contains("[") || string.contains("【"),
+              let regex = citationRegex else {
             return Text(attributed(string))
         }
         let ns = string as NSString
@@ -359,11 +415,15 @@ enum InlineRun {
     case math(String)
 
     /// 切出公式（\(...\)、\[...\]、$...$）与行内代码（`...`）。
+    ///
+    /// 直接按 `String.Index` 扫，不把整段转成 `[Character]`：
+    /// 旧写法每帧每段都要分配一个字符数组（长段落上是几万个 Character），
+    /// 而这里只是在找配对的分隔符，用 `range(of:range:)` 走的是内存查找，快一个量级。
     static func split(_ source: String) -> [InlineRun] {
-        let chars = Array(source)
+        guard !source.isEmpty else { return [.text("")] }
         var runs: [InlineRun] = []
         var buffer = ""
-        var index = 0
+        var index = source.startIndex
 
         func flush() {
             guard !buffer.isEmpty else { return }
@@ -371,49 +431,40 @@ enum InlineRun {
             buffer = ""
         }
 
-        while index < chars.count {
-            let character = chars[index]
+        while index < source.endIndex {
+            let character = source[index]
+            let next = source.index(after: index)
 
-            // \( ... \)：未闭合时先藏起 `\(`（流式只到了开头）。
-            if character == "\\", index + 1 < chars.count, chars[index + 1] == "(" {
-                if let end = find(chars, from: index + 2, ["\\", ")"]) {
+            // \( ... \) / \[ ... \]：未闭合时先藏起起始的两个字符（流式只到了开头）。
+            if character == "\\", next < source.endIndex, source[next] == "(" || source[next] == "[" {
+                let closing = source[next] == "(" ? "\\)" : "\\]"
+                let bodyStart = source.index(after: next)
+                if let end = source.range(of: closing, range: bodyStart..<source.endIndex) {
                     flush()
-                    runs.append(.math(String(chars[(index + 2)..<end])))
-                    index = end + 2
+                    runs.append(.math(String(source[bodyStart..<end.lowerBound])))
+                    index = end.upperBound
                 } else {
-                    index += 2
-                }
-                continue
-            }
-
-            // \[ ... \]：同上。
-            if character == "\\", index + 1 < chars.count, chars[index + 1] == "[" {
-                if let end = find(chars, from: index + 2, ["\\", "]"]) {
-                    flush()
-                    runs.append(.math(String(chars[(index + 2)..<end])))
-                    index = end + 2
-                } else {
-                    index += 2
+                    index = bodyStart
                 }
                 continue
             }
 
             // $ ... $（避开 $$，那种由块级处理）。
-            if character == "$", index + 1 < chars.count, chars[index + 1] != "$" {
-                if let end = find(chars, from: index + 1, ["$"]) {
-                    let content = String(chars[(index + 1)..<end])
+            if character == "$", next < source.endIndex, source[next] != "$" {
+                if let end = source.range(of: "$", range: next..<source.endIndex) {
+                    let content = String(source[next..<end.lowerBound])
                     if MathRenderer.looksLikeMath(content) {
                         flush()
                         runs.append(.math(content))
-                        index = end + 1
+                        index = source.index(after: end.lowerBound)
                         continue
                     }
                 } else {
-                    let next = chars[index + 1]
+                    let following = source[next]
                     // 紧跟数字/空白的是货币符号（$5、$ 100），原样保留；
                     // 否则是流式里只到了一半的公式，先藏起来，不裸露 `$`。
-                    if !(next.isNumber || next == " " || next == "," || next == ".") {
-                        index += 1
+                    if !(following.isNumber || following == " " || following == "," || following == ".") {
+                        index = next
                         continue
                     }
                 }
@@ -421,32 +472,22 @@ enum InlineRun {
 
             // `...`：未闭合的反引号先藏起来（流式只打出开头时最常见）。
             if character == "`" {
-                if let end = find(chars, from: index + 1, ["`"]) {
+                if let end = source.range(of: "`", range: next..<source.endIndex) {
                     flush()
-                    runs.append(.code(String(chars[(index + 1)..<end])))
-                    index = end + 1
+                    runs.append(.code(String(source[next..<end.lowerBound])))
+                    index = source.index(after: end.lowerBound)
                 } else {
-                    index += 1
+                    index = next
                 }
                 continue
             }
 
             buffer.append(character)
-            index += 1
+            index = next
         }
 
         flush()
         return runs.isEmpty ? [.text(source)] : runs
-    }
-
-    private static func find(_ chars: [Character], from start: Int, _ sequence: [Character]) -> Int? {
-        guard !sequence.isEmpty else { return nil }
-        var index = start
-        while index + sequence.count <= chars.count {
-            if Array(chars[index..<(index + sequence.count)]) == sequence { return index }
-            index += 1
-        }
-        return nil
     }
 }
 
@@ -466,7 +507,12 @@ struct MarkdownBlock: Identifiable {
         case divider
     }
 
-    let id = UUID()
+    /// 块的稳定身份：**序号**，而不是随机 UUID。
+    ///
+    /// 流式每次增量都会重新切块；若每块都生成新 UUID，SwiftUI 会认为「所有块都是新的」，
+    /// 于是每一帧把整段回答的视图全部丢掉重建（长回答上是最大的那笔开销）。
+    /// 用序号后，只有追加在末尾的新块是「新插入」，前面的块全部原样复用。
+    var id: Int = 0
     let kind: Kind
     let text: String
 
@@ -607,7 +653,11 @@ struct MarkdownBlock: Identifiable {
         }
 
         flushParagraph()
-        return blocks.isEmpty ? [MarkdownBlock(kind: .paragraph, text: source)] : blocks
+        if blocks.isEmpty {
+            return [MarkdownBlock(kind: .paragraph, text: source)]
+        }
+        for index in blocks.indices { blocks[index].id = index }
+        return blocks
     }
 
     private static func parseCells(_ line: String) -> [String] {

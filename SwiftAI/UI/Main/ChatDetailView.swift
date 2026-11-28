@@ -65,12 +65,13 @@ struct StreamingAssistantRow: View {
         VStack(alignment: .leading, spacing: 4) {
             if buffer.text.isEmpty && buffer.sources.isEmpty && !buffer.hasThinking {
                 HStack(spacing: 6) {
-                    BlinkingCursor()
+                    PulsingCursor(size: NSSize(width: 2.5, height: 14))
                     Text("正在思考…")
                         .font(.system(size: 13))
                         .foregroundStyle(.tertiary)
                 }
                 .padding(.vertical, 4)
+                .transition(StreamMotion.insert)
             } else {
                 // 流式过程中就走完整渲染（与收尾后的排版完全一致）：
                 // 代码块、表格、公式、引用角标边收边排，结束时不会有"整段重排"的跳变。
@@ -82,6 +83,9 @@ struct StreamingAssistantRow: View {
                              thinking: buffer.hasThinking ? buffer.thinking : nil)
             }
         }
+        // 只在这两种「结构性」切换时开弹簧：占位提示 → 正文、思考区出现。
+        .animation(StreamMotion.spring, value: buffer.text.isEmpty)
+        .animation(StreamMotion.spring, value: buffer.hasThinking)
     }
 }
 
@@ -201,12 +205,14 @@ struct ChatDetailView: View {
                             buffer: store.streamBuffer
                         )
                         .id(message.id)
+                        .transition(StreamMotion.insert)
                     }
                     StreamingScrollFollower(buffer: store.streamBuffer, proxy: proxy, bottomID: bottomID)
                     Color.clear
                         .frame(height: 1)
                         .id(bottomID)
                 }
+                .animation(StreamMotion.rowSpring, value: conversation.messages.count)
                 .padding(.horizontal, 28)
                 .padding(.vertical, 22)
                 .frame(maxWidth: 820)
@@ -222,9 +228,9 @@ struct ChatDetailView: View {
             .onChange(of: conversation.messages.count) { _, _ in
                 proxy.scrollTo(bottomID, anchor: .bottom)
             }
-            .onChange(of: conversation.messages.last?.text) { _, _ in
-                proxy.scrollTo(bottomID, anchor: .bottom)
-            }
+            // 注意：这里**不**再监听最后一条消息的正文。流式期间每一次增量都滚一次，
+            // 等于每秒十几次整页布局 + 玻璃气泡重绘；跟随滚动统一交给
+            // StreamingScrollFollower（4 次/秒）就够了。
             .onChange(of: store.selectedID) { _, _ in
                 proxy.scrollTo(bottomID, anchor: .bottom)
             }

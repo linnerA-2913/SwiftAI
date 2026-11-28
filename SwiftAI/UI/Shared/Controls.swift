@@ -23,23 +23,6 @@ struct VisualEffectView: NSViewRepresentable {
     }
 }
 
-/// 流式输出时跟在文字后面的闪动光标。
-struct BlinkingCursor: View {
-    @LocalState private var visible = true
-
-    var body: some View {
-        RoundedRectangle(cornerRadius: 1.1, style: .continuous)
-            .fill(Color.primary.opacity(0.82))
-            .frame(width: 2.5, height: 15)
-            .opacity(visible ? 1 : 0)
-            .onAppear {
-                withAnimation(.easeInOut(duration: 0.55).repeatForever(autoreverses: true)) {
-                    visible = false
-                }
-            }
-    }
-}
-
 // MARK: - 本地状态
 
 /// 背景：部分构建环境（关闭了 Swift 宏插件）里 `@State` 无法展开，

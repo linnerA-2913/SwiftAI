@@ -13,6 +13,9 @@ enum MarkdownSanitizer {
     /// 旧格式：`\n> 思考：\n> …（若干 `>` 开头的行）\n\n正文`。
     /// 返回 nil 表示没有可剥离的思考块。
     static func splitLegacyThinking(_ text: String) -> (body: String, thinking: String)? {
+        // 快路径：绝大多数消息里根本没有这个标记，先做一次廉价的子串检查，
+        // 避免每条气泡、每次重绘都整篇切行（长回答上是几十 KB 的分配）。
+        guard text.contains("思考：") || text.contains("思考:") else { return nil }
         let lines = text.components(separatedBy: "\n")
         guard let start = lines.firstIndex(where: {
             $0.trimmingCharacters(in: .whitespaces) == "> 思考："
@@ -82,18 +85,24 @@ enum MarkdownSanitizer {
     /// 只删「看起来像标签」的尖括号片段：`<b>`、`</think>`、`<|im_start|>` 等。
     /// 要求紧跟 `<` 的是 `/`、字母或 `|`，所以数学里的 `a < b > c` 不会被误伤。
     private static func stripTags(_ s: String) -> String {
-        let pattern = #"(?:<\|[^>\n]{0,120}\|>|</?[A-Za-z][^>\n]{0,120}>)"#
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return s }
+        // 正则只编译一次：流式里这段每帧都在跑，重复编译是纯浪费。
+        guard s.contains("<") else { return s }
+        guard let regex = tagRegex else { return s }
         let ns = s as NSString
         return regex.stringByReplacingMatches(
             in: s, range: NSRange(location: 0, length: ns.length), withTemplate: ""
         )
     }
 
+    private static let tagRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"(?:<\|[^>\n]{0,120}\|>|</?[A-Za-z][^>\n]{0,120}>)"#
+    )
+
     /// 流式未闭合的成对标记：出现奇数次时去掉最后那一处，避免 `**` / `~~` 裸露。
     private static func hideUnclosedMarkers(_ s: String) -> String {
         var out = s
         for marker in ["**", "__", "~~"] {
+            guard out.contains(marker) else { continue }
             let count = out.components(separatedBy: marker).count - 1
             if count % 2 == 1, let range = out.range(of: marker, options: .backwards) {
                 out.removeSubrange(range)
@@ -104,6 +113,8 @@ enum MarkdownSanitizer {
 
     /// 还原 markdown 转义（只处理确定是格式符的那几个，不碰 LaTeX 的 `\frac` 等）。
     private static func unescape(_ s: String) -> String {
+        // 没有反斜杠的文本（绝大多数）直接原样返回，省掉一整轮字符数组拷贝。
+        guard s.contains("\\") else { return s }
         let escapable: Set<Character> = ["*", "_", "`", "~", "#", "|", "\\"]
         var out = ""
         let chars = Array(s)

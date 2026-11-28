@@ -7,7 +7,7 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
-		5E1A0000000000000000B008 /* SwiftAIFinderAction.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 5E1A0000000000000000B003 /* SwiftAIFinderAction.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		5E1A0000000000000000B008 /* FinderAction.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 5E1A0000000000000000B003 /* FinderAction.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -20,19 +20,26 @@
 		};
 /* End PBXContainerItemProxy section */
 
+/* Begin PBXCopyFilesBuildPhase section */
+		5E1A0000000000000000B007 /* Embed Foundation Extensions */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 13;
+			files = (
+				5E1A0000000000000000B008 /* FinderAction.appex in Embed Foundation Extensions */,
+			);
+			name = "Embed Foundation Extensions";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
+
 /* Begin PBXFileReference section */
 		5E1A0000000000000000A003 /* SwiftAI.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = SwiftAI.app; sourceTree = BUILT_PRODUCTS_DIR; };
-		5E1A0000000000000000B003 /* SwiftAIFinderAction.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = FinderAction.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		5E1A0000000000000000B003 /* FinderAction.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = FinderAction.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedBuildFileExceptionSet section */
-		BB5B5B6330BA99A9002AB352 /* Exceptions for "SwiftAI" folder in "SwiftAI" target */ = {
-			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
-			membershipExceptions = (
-				Info.plist,
-			);
-			target = 5E1A0000000000000000A002 /* SwiftAI */;
-		};
 		5E1A0000000000000000B001 /* Exceptions for "FinderAction" folder in "FinderAction" target */ = {
 			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
 			membershipExceptions = (
@@ -40,6 +47,13 @@
 				Info.plist,
 			);
 			target = 5E1A0000000000000000B004 /* FinderAction */;
+		};
+		BB5B5B6330BA99A9002AB352 /* Exceptions for "SwiftAI" folder in "SwiftAI" target */ = {
+			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
+			membershipExceptions = (
+				Info.plist,
+			);
+			target = 5E1A0000000000000000A002 /* SwiftAI */;
 		};
 /* End PBXFileSystemSynchronizedBuildFileExceptionSet section */
 
@@ -61,20 +75,6 @@
 			sourceTree = "<group>";
 		};
 /* End PBXFileSystemSynchronizedRootGroup section */
-
-/* Begin PBXCopyFilesBuildPhase section */
-		5E1A0000000000000000B007 /* Embed Foundation Extensions */ = {
-			isa = PBXCopyFilesBuildPhase;
-			buildActionMask = 2147483647;
-			dstPath = "";
-			dstSubfolderSpec = 13;
-			files = (
-				5E1A0000000000000000B008 /* SwiftAIFinderAction.appex in Embed Foundation Extensions */,
-			);
-			name = "Embed Foundation Extensions";
-			runOnlyForDeploymentPostprocessing = 0;
-		};
-/* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFrameworksBuildPhase section */
 		5E1A0000000000000000A008 /* Frameworks */ = {
@@ -107,7 +107,7 @@
 			isa = PBXGroup;
 			children = (
 				5E1A0000000000000000A003 /* SwiftAI.app */,
-				5E1A0000000000000000B003 /* SwiftAIFinderAction.appex */,
+				5E1A0000000000000000B003 /* FinderAction.appex */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -158,7 +158,7 @@
 			packageProductDependencies = (
 			);
 			productName = FinderAction;
-			productReference = 5E1A0000000000000000B003 /* SwiftAIFinderAction.appex */;
+			productReference = 5E1A0000000000000000B003 /* FinderAction.appex */;
 			productType = "com.apple.product-type.app-extension";
 		};
 /* End PBXNativeTarget section */
