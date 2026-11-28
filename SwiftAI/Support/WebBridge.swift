@@ -364,6 +364,11 @@ final class WebBridge: NSObject {
         armProgressTimer(id: id, seconds: Self.idleTimeout)
         var buffer = buffers[id] ?? ""
         buffer += chunk
+        // 兜底：服务端若一直不吐换行，这个缓冲会无限增长吃内存。
+        if buffer.utf8.count > 4 * 1024 * 1024 {
+            fail(id: id, message: "流数据异常（单行超过 4MB），已中断")
+            return
+        }
 
         var event: String?
         while let newline = buffer.firstIndex(of: "\n") {

@@ -73,3 +73,28 @@ enum QwenPhase {
         return lines.isEmpty ? nil : lines.joined(separator: "\n")
     }
 }
+
+/// 思考文本的增量累加器。
+///
+/// 千问的思考内容是**累积数组**（每帧都回传「到目前为止的全部文字」），
+/// 直接把每帧内容追加到 UI 上会让同一段话重复 N 遍；这里负责算出「这一帧真正新增的后缀」。
+struct ThinkingAccumulator {
+
+    private(set) var sent = ""
+
+    /// 返回本次需要追加到 UI 的新文本；没有新增时返回 nil。
+    mutating func consume(_ full: String) -> String? {
+        guard !full.isEmpty else { return nil }
+        let suffix: String
+        if full.hasPrefix(sent) {
+            suffix = String(full.dropFirst(sent.count))
+        } else if sent.isEmpty {
+            suffix = full
+        } else {
+            // 服务端改写了前面的内容（重排摘要）：另起一行，避免两段文字粘在一起。
+            suffix = "\n" + full
+        }
+        sent = full
+        return suffix.isEmpty ? nil : suffix
+    }
+}

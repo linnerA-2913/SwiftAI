@@ -239,7 +239,13 @@ final class ChatStore: ObservableObject {
         stallWatchdog?.cancel()
         stallWatchdog = nil
         let streamed = streamBuffer.finish()
-        if let streamingMessageID, let index = selectedIndex,
+        // 按「正在生成的那条消息 id」跨会话找，而不是只看当前选中的会话：
+        // 流式期间切到别的对话再按停止，旧写法会在选中的会话里找不到消息，
+        // 已经收到的正文就整段丢了。
+        if let streamingMessageID,
+           let index = conversations.firstIndex(where: { conversation in
+               conversation.messages.contains { $0.id == streamingMessageID }
+           }),
            let messageIndex = conversations[index].messages.firstIndex(where: { $0.id == streamingMessageID }) {
             if conversations[index].messages[messageIndex].text.isEmpty {
                 conversations[index].messages[messageIndex].text = streamed

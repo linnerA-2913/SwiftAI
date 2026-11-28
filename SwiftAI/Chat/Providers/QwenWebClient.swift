@@ -157,6 +157,27 @@ struct QwenWebClient: ChatClient {
     /// - 有抓包模板 → 直连优先。URLSession 的字节流是逐块平滑到达的，
     ///   浏览器通道则受页面心跳影响、观感一阵一阵；直连被拒时再回浏览器。
     /// - 没有模板 → 直连几乎必然被 WAF 黑洞（504 挂半分钟），浏览器通道优先。
+    /// 记住「上一次真正跑通的通道」，下次直接用它。
+    ///
+    /// 之前每次都是「按模板有无决定首选，失败了再换另一条」：直连被阿里网关黑洞时
+    /// 要等一次超时才切桥接，用户看到的就是「先卡十几秒才出字」。
+    private enum TransportMemory {
+        private static let lock = NSLock()
+        nonisolated(unsafe) private static var value: Transport?
+
+        static func get() -> Transport? {
+            lock.lock()
+            defer { lock.unlock() }
+            return value
+        }
+
+        static func set(_ transport: Transport) {
+            lock.lock()
+            value = transport
+            lock.unlock()
+        }
+    }
+
     private static func sendWithFallback(
         base: URL,
         payload: [String: Any],
@@ -165,20 +186,20 @@ struct QwenWebClient: ChatClient {
         continuation: AsyncThrowingStream<String, Error>.Continuation,
         startedAt: Date
     ) async throws {
-        if request.bodyTemplate != nil {
-            do {
-                try await send(transport: .direct, base: base, payload: payload, request: request, key: key, continuation: continuation, startedAt: startedAt)
-            } catch {
-                Perf.log("[qwen] 直连失败，回退浏览器通道：\(error.localizedDescription)")
-                try await send(transport: .bridge, base: base, payload: payload, request: request, key: key, continuation: continuation, startedAt: startedAt)
-            }
-        } else {
-            do {
-                try await send(transport: .bridge, base: base, payload: payload, request: request, key: key, continuation: continuation, startedAt: startedAt)
-            } catch {
-                Perf.log("[qwen] 浏览器通道失败，回退直连：\(error.localizedDescription)")
-                try await send(transport: .direct, base: base, payload: payload, request: request, key: key, continuation: continuation, startedAt: startedAt)
-            }
+        // 首选顺序：上次成功的通道 → 有抓包模板时直连 → 否则桥接。
+        let remembered = TransportMemory.get()
+        let first: Transport = remembered ?? (request.bodyTemplate != nil ? .direct : .bridge)
+        let second: Transport = first == .direct ? .bridge : .direct
+
+        do {
+            try await send(transport: first, base: base, payload: payload, request: request, key: key,
+                           continuation: continuation, startedAt: startedAt)
+            TransportMemory.set(first)
+        } catch {
+            Perf.log("[qwen] \(first == .direct ? "直连" : "浏览器")通道失败，回退另一条：\(error.localizedDescription)")
+            try await send(transport: second, base: base, payload: payload, request: request, key: key,
+                           continuation: continuation, startedAt: startedAt)
+            TransportMemory.set(second)
         }
     }
 
@@ -331,11 +352,14 @@ struct QwenWebClient: ChatClient {
     private static func applyThinking(_ config: inout [String: Any], enabled: Bool) {
         config["thinking_enabled"] = enabled
         config["auto_thinking"] = enabled
-        config["thinking_mode"] = enabled ? "Auto" : "Off"
+        // 关闭思考时官方/社区实现用的是 "Disabled"（不是 "Off"）。
+        // 取值不被识别时服务端可能退回 Auto，那就会白等一整轮推理才出字。
+        config["thinking_mode"] = enabled ? "Auto" : "Disabled"
         if !enabled {
             config["output_schema"] = "phase"
             config["thinking_format"] = "summary"
         }
+        Perf.log("[qwen] thinking=\(enabled) mode=\(enabled ? "Auto" : "Disabled")")
     }
 
     /// 联网搜索在千问网页版是消息级的 `chat_type`：网页里点开「联网搜索」
@@ -418,6 +442,9 @@ struct QwenWebClient: ChatClient {
         object["parentId"] = ""
         object["parent_id"] = NSNull()
         object["stream"] = true
+        // 必须为 true：抓包模板可能来自非流式请求（例如标题生成），
+        // 少了它服务端会按「整段返回」处理，界面就会憋到最后一次性蹦出来。
+        object["incremental_output"] = true
         object["version"] = "2.1"
         object["timestamp"] = Int(Date().timeIntervalSince1970)
         // 模型名以网页模板为准（网页正在用的那个一定可用）。
@@ -446,6 +473,10 @@ struct QwenWebClient: ChatClient {
         var lastPhase = ""
         /// 思考区是否已经打开（用来配对开/关标记，保证思考永远进思考区）。
         var thinkingOpen = false
+        /// 思考增量累加器：千问的 `extra.summary_thought.content` 是累积数组，
+        /// 只把新增后缀送进思考区，思考才是逐句长出来的（而不是整段重复 N 遍）。
+        var thinking = ThinkingAccumulator()
+        var gotFirstThinking = false
         var collector = SearchReferenceCollector()
         var chatID = (payload["chat_id"] as? String) ?? ""
         let transportName = transport == .direct ? "直连" : "浏览器"
@@ -454,6 +485,8 @@ struct QwenWebClient: ChatClient {
             Perf.log(String(format: "[qwen.t] %@ %@ +%.3fs", transportName, label, Date().timeIntervalSince(startedAt)))
         }
         var frameSeq = 0
+        /// 只有开了流日志 / 指定了 SSE dump 才逐帧格式化诊断串。
+        let wantsFrameDump = Perf.enabled || (Diag.value("SWIFTAI_SSE_DUMP")?.isEmpty == false)
 
         /// 往思考区追加（自动补开标记）。
         func pushThinking(_ text: String) {
@@ -462,11 +495,21 @@ struct QwenWebClient: ChatClient {
             if !thinkingOpen {
                 thinkingOpen = true
                 out += StreamMarkers.thinkOn
-                mark("思考摘要")
             }
             out += text
             got = true
             continuation.yield(out)
+        }
+
+        /// 思考内容的增量推送：`full` 是「服务端此刻的完整思考文本」。
+        func streamThinking(_ full: String) {
+            guard request.thinking, !full.isEmpty else { return }
+            guard let suffix = thinking.consume(full) else { return }
+            if !gotFirstThinking {
+                gotFirstThinking = true
+                mark("首个思考字节")
+            }
+            pushThinking(suffix)
         }
 
         /// 关闭思考区（正文开始前必须调用，标记才能配对）。
@@ -496,18 +539,21 @@ struct QwenWebClient: ChatClient {
             }
         }
 
-        func consume(_ object: [String: Any], status: Int) throws {
+        func consume(_ object: [String: Any], status: Int, mayContainSources: Bool) throws {
             // 任何一帧都算「服务端还活着」（含检索/思考帧），供看门狗判断是否真卡死。
             StreamHeartbeat.shared.touch()
             if !gotFirstFrame {
                 gotFirstFrame = true
                 mark("首个 SSE 帧")
             }
-            dumpFrame(object)
+            if wantsFrameDump { dumpFrame(object) }
             // 千问联网时的搜索结果可能落在 extra / search_results / web_pages 等任意层级，
             // 递归扫描整帧抓出带 url + 标题的来源，随流发出结构化标记行。
-            for line in collector.ingest(object) where !line.isEmpty {
-                continuation.yield(line)
+            // 只有这一帧确实带 url 时才扫：正文帧占绝大多数，逐帧递归整棵树纯属浪费。
+            if mayContainSources {
+                for line in collector.ingest(object) where !line.isEmpty {
+                    continuation.yield(line)
+                }
             }
             // v2 响应里会话 id 可能叫 chatId 也可能叫 chat_id。
             for field in ["chat_id", "chatId"] {
@@ -521,28 +567,27 @@ struct QwenWebClient: ChatClient {
                 throw ChatError.server(status: status, message: Self.errorText(from: object))
             }
 
-            // answer 阶段的 finished 帧就是全文结束；服务端发完它可能不关流，
-            // 必须自己识别并跳出循环，否则界面会一直转圈。
-            if let choices = object["choices"] as? [[String: Any]],
-               let delta = choices.first?["delta"] as? [String: Any],
-               (delta["phase"] as? String) == "answer",
-               (delta["status"] as? String) == "finished" {
-                sawFinish = true
-            }
-
             // v2 的正文位置可能随返回阶段变化：优先 choices[].delta.content，
             // 再退到 message.content / output.text / 顶层 content。
             var content: String?
             var phase = ""
+            var statusText = ""
             if let choices = object["choices"] as? [[String: Any]], let first = choices.first {
                 if let delta = first["delta"] as? [String: Any] {
                     content = delta["content"] as? String
                     phase = delta["phase"] as? String ?? ""
+                    statusText = delta["status"] as? String ?? ""
                 }
                 if content == nil, let message = first["message"] as? [String: Any] {
                     content = message["content"] as? String
                     if phase.isEmpty { phase = message["phase"] as? String ?? "" }
                 }
+            }
+
+            // answer 阶段的 finished 帧就是全文结束；服务端发完它可能不关流，
+            // 必须自己识别并跳出循环，否则界面会一直转圈。
+            if phase == "answer", statusText == "finished" {
+                sawFinish = true
             }
             if content == nil, let output = object["output"] as? [String: Any] {
                 content = output["text"] as? String
@@ -560,10 +605,13 @@ struct QwenWebClient: ChatClient {
             if QwenPhase.isThinking(stage) {
                 guard request.thinking else { return }
                 if let summary = QwenPhase.thinkingSummary(in: object) {
-                    pushThinking(summary)
+                    streamThinking(summary)
                 } else if let content, !content.isEmpty {
-                    pushThinking(content)
+                    // 少数版本把思考文字放在 content 里（增量），拼到已发内容后面再 diff。
+                    streamThinking(thinking.sent + content)
                 }
+                // thinking 阶段的 finished 帧：思考结束，立刻收拢思考区。
+                if statusText == "finished" { closeThinking() }
                 return
             }
 
@@ -618,7 +666,11 @@ struct QwenWebClient: ChatClient {
             // 同上：风控头接管之后，X-Request-Id 要换回本请求的 UUID。
             urlRequest.setValue(UUID().uuidString, forHTTPHeaderField: "X-Request-Id")
 
-            let (bytes, response) = try await URLSession.shared.bytes(for: urlRequest)
+            // 只在「等响应头」这一步限时：直连被黑洞时 25 秒就切桥接，
+            // 而不是按 URLRequest 的 180 秒空闲超时干等（那就是用户说的「先卡十几秒」）。
+            let (bytes, response) = try await FirstByteTimeout.run(seconds: 25) {
+                try await URLSession.shared.bytes(for: urlRequest)
+            }
             mark("收到 HTTP 响应头")
             guard let http = response as? HTTPURLResponse else {
                 throw ChatError.server(status: -1, message: "响应格式异常")
@@ -643,7 +695,7 @@ struct QwenWebClient: ChatClient {
                 guard let payloadText = SSE.payload(from: line), !payloadText.isEmpty else { continue }
                 if payloadText == "[DONE]" { break }
                 guard let object = SSE.jsonObject(payloadText) else { continue }
-                try consume(object, status: http.statusCode)
+                try consume(object, status: http.statusCode, mayContainSources: payloadText.contains("url"))
                 if sawFinish { break }
                 // 联网搜索时千问会一直推 content 为空的心跳帧、从不发 finished：
                 // 正文已经 25 秒没长过就当作结束，别让界面永远转圈。
@@ -671,7 +723,7 @@ struct QwenWebClient: ChatClient {
             )
             for try await event in stream {
                 guard let object = SSE.jsonObject(event.data) else { continue }
-                try consume(object, status: 200)
+                try consume(object, status: 200, mayContainSources: event.data.contains("url"))
                 if sawFinish { break }
                 if gotFirstContent, Date().timeIntervalSince(lastBodyAt) > 25 {
                     mark("正文静默 25s，主动收尾")
@@ -711,11 +763,20 @@ struct QwenWebClient: ChatClient {
         return url
     }
 
-    private static func timezoneString() -> String {
+    /// `DateFormatter` 的构造很贵（内部要建 ICU 格式化器，毫秒级），
+    /// 这里复用一份并加锁——每个请求都会用到它，不能每次新建。
+    private static let timezoneFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "EEE MMM dd yyyy HH:mm:ss 'GMT'Z"
-        return formatter.string(from: Date())
+        return formatter
+    }()
+    private static let timezoneLock = NSLock()
+
+    private static func timezoneString() -> String {
+        timezoneLock.lock()
+        defer { timezoneLock.unlock() }
+        return timezoneFormatter.string(from: Date())
     }
 }
 

@@ -45,10 +45,19 @@ struct DeepSeekWebClient: ChatClient {
         do {
             try await flow(transport: .direct, base: base, key: key, request: request, continuation: continuation)
         } catch {
-            guard isAuthFailure(error) else { throw error }
-            Perf.stamp("direct transport rejected, switching to bridge", since: started)
+            guard isAuthFailure(error) || isTransportFailure(error) else { throw error }
+            Perf.stamp("direct transport unusable, switching to bridge", since: started)
             try await flow(transport: .bridge, base: base, key: key, request: request, continuation: continuation)
         }
+    }
+
+    /// 通道级失败：首字节超时、网关黑洞、5xx。这类错误换一条通道往往就好，
+    /// 以前只对 401/403 回退，结果「直连被拦」会直接把错误抛给用户。
+    private static func isTransportFailure(_ error: Error) -> Bool {
+        guard case ChatError.server(let status, let message) = error else { return false }
+        if status == -1 || (500..<600).contains(status) { return true }
+        let keywords = ["没有响应", "timed out", "time-out", "gateway", "waf", "连接"]
+        return keywords.contains { message.localizedCaseInsensitiveContains($0) }
     }
 
     private static func isAuthFailure(_ error: Error) -> Bool {
@@ -295,8 +304,11 @@ struct DeepSeekWebClient: ChatClient {
             }
             // 搜索结果和正文在同一条流里，但结果落在独立的 SEARCH / TOOL_SEARCH /
             // TOOL_OPEN 碎片中。先发出来源标记行，气泡在正文出现前就能显示引用块。
-            for line in collector.ingest(object) where !line.isEmpty {
-                continuation.yield(line)
+            // 只有这一帧确实带 url 才扫整棵树——正文帧占绝大多数，逐帧递归是白费力气。
+            if data.contains("url") {
+                for line in collector.ingest(object) where !line.isEmpty {
+                    continuation.yield(line)
+                }
             }
             for delta in deltas where !delta.isEmpty {
                 got = true
@@ -317,7 +329,10 @@ struct DeepSeekWebClient: ChatClient {
             urlRequest.httpBody = try JSONSerialization.data(withJSONObject: body)
             urlRequest.applyCapturedHeaders(request.extraHeaders)
 
-            let (bytes, response) = try await URLSession.shared.bytes(for: urlRequest)
+            // 同上：等响应头最多 25 秒，被拦时尽快切到浏览器通道。
+            let (bytes, response) = try await FirstByteTimeout.run(seconds: 25) {
+                try await URLSession.shared.bytes(for: urlRequest)
+            }
             let status = (response as? HTTPURLResponse)?.statusCode ?? -1
             let contentType = (response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Content-Type") ?? ""
             if Perf.enabled { Perf.log("[perf] completion headers status=\(status)") }

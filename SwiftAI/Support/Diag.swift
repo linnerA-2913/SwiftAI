@@ -27,8 +27,14 @@ enum Diag {
         for (key, value) in object { fileValues[key] = "\(value)" }
     }
 
+    /// 环境变量只取一次快照。
+    ///
+    /// 之前每次 `value()` 都调 `ProcessInfo.processInfo.environment`，而 `Perf.enabled`
+    /// 又会频繁调用它——这是一次跨到 Foundation 的字典构造，放在流式热路径上是纯开销。
+    private static let environment: [String: String] = ProcessInfo.processInfo.environment
+
     static func value(_ key: String) -> String? {
-        if let raw = ProcessInfo.processInfo.environment[key], !raw.isEmpty { return raw }
+        if let raw = environment[key], !raw.isEmpty { return raw }
         load()
         return fileValues[key]
     }
