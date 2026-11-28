@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- App 扩展在 macOS 上强制沙箱；扩展只把文件路径转成 URL 打给主 App，
+	     读文件与抽正文都在（无沙箱的）主 App 里完成。 -->
+	<key>com.apple.security.app-sandbox</key>
+	<true/>
+</dict>
+</plist>

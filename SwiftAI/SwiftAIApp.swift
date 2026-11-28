@@ -38,6 +38,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItemController: StatusItemController?
     private var globalHotKey: GlobalHotKey?
 
+    /// URL 事件要赶在「App 是被 URL 拉起的」那条事件送达之前就注册好，
+    /// 因此放在 willFinishLaunching，而不是 didFinishLaunching。
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        NSAppleEventManager.shared().setEventHandler(
+            self,
+            andSelector: #selector(handleGetURLEvent(_:withReplyEvent:)),
+            forEventClass: AEEventClass(kInternetEventClass),
+            andEventID: AEEventID(kAEGetURL)
+        )
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         Diag.load()
         // 建任何 WKWebView 之前先搬旧的网站数据，内置浏览器的登录态才不会丢。
@@ -153,5 +164,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             MainWindowController.shared.show()
         }
         return true
+    }
+
+    // MARK: - swiftai:// URL（Finder「发送到 SwiftAI」扩展入口）
+
+    @objc private func handleGetURLEvent(_ event: NSAppleEventDescriptor, withReplyEvent reply: NSAppleEventDescriptor) {
+        guard let raw = event.paramDescriptor(forKeyword: keyDirectObject)?.stringValue,
+              let url = URL(string: raw),
+              url.scheme?.lowercased() == "swiftai",
+              url.host?.lowercased() == "attach" else { return }
+
+        let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
+        // path=<file-url> 可重复出现：Finder 里多选几个文件一次送进来。
+        let files = (components?.queryItems ?? []).filter { $0.name == "path" }
+            .compactMap { URL(string: $0.value ?? "") }
+            .filter { $0.isFileURL }
+        guard !files.isEmpty else { return }
+
+        // 先排队再亮窗口：窗口重新出现时 ChatDetailView 的 onAppear 会取走队列。
+        IncomingIntake.shared.enqueue(files)
+        Perf.log("[intake] queued \(files.count) file(s): " + files.map(\.lastPathComponent).joined(separator: "、"))
+        MainWindowController.shared.show()
     }
 }

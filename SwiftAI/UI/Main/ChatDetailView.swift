@@ -120,6 +120,9 @@ struct ChatDetailView: View {
     @LocalState private var attachments: [ChatAttachment] = []
     @LocalState private var attachmentError: String?
 
+    /// Finder「发送到 SwiftAI」等外部入口投递进来的文件队列。
+    @ObservedObject private var intake = IncomingIntake.shared
+
     private let bottomID = "chat.bottom"
 
     var body: some View {
@@ -129,6 +132,10 @@ struct ChatDetailView: View {
         content
             .safeAreaInset(edge: .bottom, spacing: 0) { footer }
         .background(Color(nsColor: .windowBackgroundColor))
+        // 外部投递的文件（Finder 扩展 / swiftai:// URL）自动进附件栏：
+        // onAppear 兜住「队列先到、视图后建」的情况，onChange 兜住窗口已开着的情况。
+        .onAppear { loadExternalFilesIfNeeded() }
+        .onChange(of: intake.pendingURLs) { _, _ in loadExternalFilesIfNeeded() }
         // 标题交给系统标题栏：主标题＝会话名，副标题＝模型。
         // 窗口用 unified 工具栏样式，标题与按钮因此落在同一行。
         .alert("附件没有添加成功", isPresented: Binding(
@@ -297,7 +304,18 @@ struct ChatDetailView: View {
 
         guard panel.runModal() == .OK else { return }
 
-        let urls = panel.urls
+        loadExternalFiles(panel.urls)
+    }
+
+    /// Finder 扩展投递进来的文件：有就取走，装进附件栏。
+    private func loadExternalFilesIfNeeded() {
+        let urls = intake.consume()
+        guard !urls.isEmpty else { return }
+        loadExternalFiles(urls)
+    }
+
+    /// 把文件装进附件栏（文件选择器与外部投递共用）。
+    private func loadExternalFiles(_ urls: [URL]) {
         // 按这条对话绑定的模式判断能否看图（设置里刚切换的模式不影响老对话）。
         let mode = store.selectedProvider
         let canSeeImages = settings.supportsVision(provider: mode, model: store.selectedModel)
@@ -313,8 +331,10 @@ struct ChatDetailView: View {
                         continue
                     }
                     attachments.append(attachment)
+                    Perf.log("[attach] added \(attachment.name) (\(attachment.text.count) 字)")
                 case .failure(let error):
                     attachmentError = error.errorDescription
+                    Perf.log("[attach] failed \(url.lastPathComponent): \(error.errorDescription ?? "未知错误")")
                 }
             }
         }
