@@ -237,7 +237,7 @@ final class BrowserLoginController: NSObject {
             token = capturedSession.bearer
             cookiesToUse = capturedSession.cookie.isEmpty ? cookieHeader : capturedSession.cookie
             extra = capturedSession.extraHeaders
-            setStatus("已抓到网页真实请求头（\(extra.count) 个头），正在验证…", busy: true)
+            setStatus("请求头已获取（\(extra.count) 个头），验证中…", busy: true)
         } else {
             switch kind {
             case .deepseekWeb:
@@ -280,7 +280,7 @@ final class BrowserLoginController: NSObject {
     /// 用真实接口验证一次，避免「看起来登录成功、发消息却 401」。
     private func verify(token: String, cookies: String, extra: [String: String]) {
         isVerifying = true
-        setStatus("正在用真实接口验证登录态…", busy: true)
+        setStatus("验证登录态…", busy: true)
 
         var request = ProviderSettingsStore.shared.makeRequest(
             messages: [ChatMessage(role: .user, text: "hi")]
@@ -298,7 +298,7 @@ final class BrowserLoginController: NSObject {
                     received = true
                     break
                 }
-                if !received { failure = "接口没有返回内容" }
+                if !received { failure = "未返回内容" }
             } catch {
                 failure = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
             }
@@ -311,11 +311,11 @@ final class BrowserLoginController: NSObject {
                 // 登录本身没问题、但接口仍拒绝：保持窗口开着，让用户在本窗口里发一句话，
                 // 我们再抓一次真实请求头（通常这时就能拿到新的 Authorization / Cookie）。
                 self.didSucceed = false
-                self.setStatus("接口仍拒绝：\(failure.prefix(80))　→ 请在本窗口里发一句话后点「验证并接管」", busy: false)
+                self.setStatus("接口拒绝：\(failure.prefix(80))　→ 请发送消息后再次尝试「验证并接管」", busy: false)
                 self.startPolling()
             } else {
                 Perf.log("[verify] provider=\(provider.rawValue) 成功")
-                self.setStatus("✅ 登录态可用，已接管", busy: false)
+                self.setStatus("✅ 成功", busy: false)
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
                     guard let self else { return }
                     let callback = self.onFinish
@@ -370,15 +370,15 @@ final class BrowserLoginController: NSObject {
     /// 在页面里替用户发一句话：只为拿到网页真实请求体 / 请求头，用来做模板。
     @objc private func sendProbe() {
         guard let webView else { return }
-        setStatus("正在替你发一句…（如果没发出去，请手动输入一句）", busy: true)
+        setStatus("发送中", busy: true)
         webView.evaluateJavaScript(Self.probeScript) { [weak self] result, error in
             guard let self else { return }
             if let error {
-                self.setStatus("自动发送失败：\(error.localizedDescription)，请手动输入一句", busy: false)
+                self.setStatus("自动发送失败：\(error.localizedDescription)", busy: false)
                 return
             }
             if let value = result as? String, value == "no-input" {
-                self.setStatus("没找到输入框：请手动点进对话框输入一句", busy: false)
+                self.setStatus("未找到输入框", busy: false)
                 return
             }
             DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
@@ -447,7 +447,7 @@ extension BrowserLoginController: WKScriptMessageHandler {
         captured.append(request)
         if captured.count > 60 { captured.removeFirst(captured.count - 60) }
         Self.dumpCapture(request, headerKeys: Array(headers.keys))
-        setStatus("已抓到一个带鉴权的请求（\(captured.count)），登录后点「验证并接管」", busy: true)
+        setStatus("请求已获取（\(captured.count)），登录后点按「验证并接管」", busy: true)
     }
 
     /// 诊断：把抓到的请求逐条落到 /tmp 文件（只记 URL / 方法 / 头的名字 / 请求体，
@@ -478,7 +478,7 @@ extension BrowserLoginController: WKScriptMessageHandler {
 extension BrowserLoginController: WKNavigationDelegate {
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         guard !didSucceed, !isVerifying else { return }
-        setStatus("页面已加载：登录后在本窗口里发一句话，再点「验证并接管」。", busy: true)
+        setStatus("登录并发送消息后点按「验证并接管」。", busy: true)
         harvest()
     }
 

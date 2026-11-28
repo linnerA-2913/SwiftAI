@@ -27,19 +27,19 @@ enum ProviderKind: String, Codable, CaseIterable, Identifiable, Sendable {
 
     var displayName: String {
         switch self {
-        case .openAICompatible: "OpenAI 兼容接口"
-        case .deepseekWeb: "DeepSeek 登录态"
-        case .qwenWeb: "千问登录态"
-        case .mock: "离线演示"
+        case .openAICompatible: "OpenAI API"
+        case .deepseekWeb: "DeepSeek Web"
+        case .qwenWeb: "Qwen Web"
+        case .mock: "Offline"
         }
     }
 
     var subtitle: String {
         switch self {
-        case .openAICompatible: "官方 API Key / 本地桥接都可"
-        case .deepseekWeb: "基于网页抓取 UserToken 实现白嫖对话"
-        case .qwenWeb: "基于网页抓取 UserToken 实现白嫖对话"
-        case .mock: "示例模式（无网络请求）"
+        case .openAICompatible: "使用 API Key 或本地桥接"
+        case .deepseekWeb: "登录 Deepseek 账号以开始免费对话（相对稳定，可用性高）"
+        case .qwenWeb: "登录 Qwen 账号以开始免费对话（由于阿里风控，Qwen Web 服务极不稳定）"
+        case .mock: "离线模式"
         }
     }
 
@@ -126,16 +126,10 @@ enum ProviderKind: String, Codable, CaseIterable, Identifiable, Sendable {
             """
         case .deepseekWeb:
             """
-            使用「用浏览器登录」在内置窗口里登录 chat.deepseek.com 即可，App 会自动读取 Cookie 与
-            LocalStorage 里的 userToken（token 有时长，失效后重新登录一次即可）。
-
             基于网页登录态的路径不属于官方路径，可能随时失效，由此带来的风控或其它风险请用户自行承担。
             """
         case .qwenWeb:
             """
-            使用「用浏览器登录」在内置窗口里登录 chat.qwen.ai 即可，App 会自动读取
-            tongyi_sso_ticket 与 Cookie 。
-
             基于网页端登录的千问同样支持同一会话的上下文，可自动续聊。
             
             基于网页登录态的路径不属于官方路径，可能随时失效，由此带来的风控或其它风险请用户自行承担。
