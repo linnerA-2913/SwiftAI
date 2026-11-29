@@ -6,7 +6,11 @@ struct SettingsView: View {
 
     @ObservedObject var settings: ProviderSettingsStore
     @ObservedObject private var updater = UpdateChecker.shared
-    @Environment(\.dismiss) private var dismiss
+    /// 关闭设置页（应用内是一页，关掉就是切回对话）。
+    var onClose: () -> Void = {}
+
+    /// 用来切换暗色 / 亮色的品牌字标。
+    @Environment(\.colorScheme) private var colorScheme
 
     @LocalState private var isTesting = false
     /// iCloud 钥匙串同步开关（直接读写 `Keychain.iCloudSync`，切换时即时搬迁条目）。
@@ -21,6 +25,38 @@ struct SettingsView: View {
     }
 
     var body: some View {
+        form
+        // 没有「完成」按钮：改动即时生效，离开这一页就落盘。
+        .onChange(of: iCloudKeychain) { _, value in Keychain.iCloudSync = value }
+        .onAppear { iCloudKeychain = Keychain.iCloudSync }
+        .onDisappear { settings.persist() }
+        // 但这一页是盖在详情区上的，没有关闭红绿灯，所以留一个隐形的 Esc 通道。
+        .background {
+            Button("关闭") { onClose() }
+                .keyboardShortcut(.escape, modifiers: [])
+                .opacity(0)
+                .accessibilityHidden(true)
+        }
+    }
+
+    /// 顶部品牌区：字标水平居中，亮色用黑字标、暗色用白字标。
+    private var brandHeader: some View {
+        Group {
+            if let logo = Self.logo(for: colorScheme) {
+                Image(nsImage: logo)
+                    .resizable()
+                    .interpolation(.high)
+                    .aspectRatio(contentMode: .fit)
+                    .frame(height: 32)
+                    .accessibilityHidden(true)
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.top, 26)
+        .padding(.bottom, 6)
+    }
+
+    private var form: some View {
         Form {
             Section {
                 Picker("服务", selection: $settings.kind) {
@@ -28,14 +64,13 @@ struct SettingsView: View {
                         Text(kind.displayName).tag(kind)
                     }
                 }
-                Text(settings.kind.subtitle)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Text("切换服务商或模型只对之后新建的对话生效；已存在的对话保持创建时的模式与模型不变。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
             } header: {
-                Text("服务商")
+                // 品牌字标放在第一个分组的 header 里：header 不属于分组卡片，
+                // 不会有灰底，而且跟着整页一起滚动（不是固定页头）。
+                VStack(alignment: .leading, spacing: 14) {
+                    brandHeader
+                    sectionHeader("服务商")
+                }
             }
 
             if isWebProvider {
@@ -56,15 +91,11 @@ struct SettingsView: View {
                         .font(.system(.body, design: .monospaced))
                 }
             } header: {
-                Text("连接")
-            } footer: {
-                if settings.kind.usesBaseURL {
-                    Text("Base URL 需要带版本号，例如 https://api.deepseek.com/v1")
-                }
+                sectionHeader("连接")
             }
 
             if settings.kind == .openAICompatible {
-                Section("快捷预设") {
+                Section {
                     ForEach(ProviderSettingsStore.Preset.all) { preset in
                         Button {
                             settings.applyPreset(preset)
@@ -80,50 +111,56 @@ struct SettingsView: View {
                         }
                         .buttonStyle(.plain)
                     }
+                } header: {
+                    sectionHeader("快捷预设")
                 }
             }
 
             if settings.kind == .deepseekWeb {
-                Section("网页版增强") {
+                Section {
                     Toggle("深度思考", isOn: $settings.thinking)
                     Toggle("智能搜索", isOn: $settings.search)
+                } header: {
+                    sectionHeader("网页版增强")
                 }
             }
 
             if isWebProvider {
-                Section("手动填写（备用）") {
+                Section {
                     DisclosureGroup("凭据与 Cookie", isExpanded: $showManual) {
                         SecureField(settings.kind.tokenLabel, text: $settings.token, prompt: Text("一般不需要手填"))
                             .font(.system(.body, design: .monospaced))
                         TextField("Cookie（可选）", text: $settings.cookies, prompt: Text("粘贴 F12 里整串 Cookie"))
                             .font(.system(.body, design: .monospaced))
                         Button("从剪贴板粘贴 cURL / Cookie") { importFromPasteboard() }
-                        Text("如果你已经在浏览器里登录，直接点上面的「用浏览器登录」即可，不需要这些。")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
                     }
+                } header: {
+                    sectionHeader("手动填写（备用）")
                 }
             }
 
             if let help = settings.kind.tokenHelp {
-                Section("说明") {
+                Section {
                     Text(help)
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
+                } header: {
+                    sectionHeader("说明")
                 }
             }
 
-            Section("安全") {
+            Section {
                 Toggle("通过 iCloud 钥匙串同步登录态", isOn: $iCloudKeychain)
-                Text("开启后，登录凭据（token / Cookie）会用 iCloud 钥匙串加密同步到同一 Apple 账号的其它设备，"
-                     + "不必每台机器重新登录。关闭时会立刻把条目改回只存本机。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+            } header: {
+                sectionHeader("安全")
+            } footer: {
+                // iCloud 同步要求 App 带 keychain-access-groups 等签名权限；
+                // 当前是用 ad-hoc 签名构建的，写入会返回 -34018，功能实际不可用。
+                Text("未使用 ADP 签名并构建应用，该功能不可用。")
             }
 
-            Section("更新") {
+            Section {
                 HStack {
                     Text("当前版本 \(updater.displayVersion)")
                     Spacer()
@@ -133,6 +170,8 @@ struct SettingsView: View {
                     .disabled(updater.state == .checking)
                 }
                 updateStatus
+            } header: {
+                sectionHeader("更新")
             }
 
             Section {
@@ -152,17 +191,31 @@ struct SettingsView: View {
             }
         }
         .formStyle(.grouped)
-        // 没有「完成」按钮：改动即时生效，关窗就落盘。
-        .onChange(of: iCloudKeychain) { _, value in Keychain.iCloudSync = value }
-        .onAppear { iCloudKeychain = Keychain.iCloudSync }
-        .onDisappear { settings.persist() }
-        // 但浮层里是以 sheet 打开的，没有关闭红绿灯，所以留一个隐形的 Esc 通道。
-        .background {
-            Button("关闭") { dismiss() }
-                .keyboardShortcut(.escape, modifiers: [])
-                .opacity(0)
-                .accessibilityHidden(true)
+    }
+
+    /// 品牌字标：亮色 / 暗色各一张 SVG，只读一次。
+    private static let lightLogo: NSImage? = loadLogo("swiftai-logo-light")
+    private static let darkLogo: NSImage? = loadLogo("swiftai-logo-dark")
+
+    private static func loadLogo(_ name: String) -> NSImage? {
+        guard let url = Bundle.main.url(forResource: name, withExtension: "svg") else {
+            Perf.log("[settings] 缺少字标资源 \(name).svg")
+            return nil
         }
+        return NSImage(contentsOf: url)
+    }
+
+    private static func logo(for scheme: ColorScheme) -> NSImage? {
+        scheme == .dark ? (darkLogo ?? lightLogo) : (lightLogo ?? darkLogo)
+    }
+
+    /// 设置里的分组标题（一级标题）。
+    ///
+    /// 系统 `Form` 的分组头默认是 caption 一级的小字，跟下面的标签几乎一样大——
+    /// 分不清「这是新的一组」。这里统一放大到 17pt 半粗，层级一眼能看出来。
+    private func sectionHeader(_ title: String) -> some View {
+        Text(title)
+            .font(.system(size: 17, weight: .semibold))
     }
 
     // MARK: - 登录
@@ -192,13 +245,7 @@ struct SettingsView: View {
                     .foregroundStyle(.green)
             }
         } header: {
-            Text("账号")
-        } footer: {
-            Text(
-                settings.kind == .deepseekWeb
-                    ? "点开后在内置浏览器里正常登录 chat.deepseek.com 即可，App 会自动接管 Cookie 与 userToken，无需开发者工具。"
-                    : "点开后在内置浏览器里正常登录 chat.qwen.ai 即可，App 会自动接管 tongyi_sso_ticket 等 Cookie。"
-            )
+            sectionHeader("账号")
         }
     }
 
@@ -250,9 +297,7 @@ struct SettingsView: View {
     private var updateStatus: some View {
         switch updater.state {
         case .idle:
-            Text("启动时会自动检查一次。")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+            EmptyView()
         case .checking:
             HStack(spacing: 6) {
                 ProgressView().controlSize(.small)

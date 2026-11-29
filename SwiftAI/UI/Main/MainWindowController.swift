@@ -24,6 +24,36 @@ final class MainWindowController: NSObject, NSWindowDelegate {
             window.deminiaturize(nil)
         }
         window?.makeKeyAndOrderFront(nil)
+        configureToolbar()
+        // SwiftUI 的工具栏是视图出现之后才挂到窗口上的，首帧还拿不到；
+        // 这里补两次，保证把显示模式压成「仅图标」。
+        DispatchQueue.main.async { [weak self] in self?.configureToolbar() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in self?.configureToolbar() }
+    }
+
+    /// 工具栏固定成「仅图标」，并且关掉用户修改显示方式 / 自定义工具栏的入口。
+    ///
+    /// 右键（或在标题栏空白处右键）工具栏时，系统会弹一个
+    /// 「Icon and Text / Icon Only」的显示模式菜单——那是 `NSToolbar` 内置的。
+    /// `allowsDisplayModeCustomization = false` 让显示模式不再由用户改动，
+    /// `allowsUserCustomization = false` 同时收掉「Customize Toolbar…」，
+    /// 两者都关掉之后这个右键菜单就没有内容可显示了。
+    private func configureToolbar() {
+        guard let toolbar = window?.toolbar else { return }
+        if toolbar.displayMode != .iconOnly {
+            toolbar.displayMode = .iconOnly
+        }
+        if toolbar.allowsDisplayModeCustomization {
+            toolbar.allowsDisplayModeCustomization = false
+        }
+        if toolbar.allowsUserCustomization {
+            toolbar.allowsUserCustomization = false
+        }
+        Perf.log("[toolbar] displayMode=\(toolbar.displayMode.rawValue) 可改显示模式=\(toolbar.allowsDisplayModeCustomization) 可自定义=\(toolbar.allowsUserCustomization)")
+    }
+
+    func windowDidBecomeKey(_ notification: Notification) {
+        configureToolbar()
     }
 
     func close() {

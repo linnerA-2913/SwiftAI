@@ -6,18 +6,14 @@ struct MainWindowView: View {
     @ObservedObject var store: ChatStore
     @ObservedObject var settings: ProviderSettingsStore
 
-    @LocalState private var isShowingSettings = false
+    @ObservedObject private var nav = AppNavigation.shared
 
     var body: some View {
         NavigationSplitView {
             SidebarView(store: store)
                 .navigationSplitViewColumnWidth(min: 220, ideal: 264, max: 320)
         } detail: {
-            ChatDetailView(
-                store: store,
-                settings: settings,
-                onOpenSettings: { isShowingSettings = true }
-            )
+            detail
         }
         .navigationSplitViewStyle(.balanced)
         // 边缘效果交给系统（NSScrollPocket）：显隐由系统按滚动位置自己控制——
@@ -28,9 +24,33 @@ struct MainWindowView: View {
         .scrollEdgeEffectStyle(.soft, for: .top)
         .scrollEdgeEffectStyle(.soft, for: .bottom)
         .frame(minWidth: 880, minHeight: 560)
-        .sheet(isPresented: $isShowingSettings) {
-            SettingsView(settings: settings)
-                .frame(width: 560, height: 620)
+        // 选中任意对话就离开设置页（侧栏点击、⌘N 新建都算）。
+        .onChange(of: store.selectedID) { _, _ in nav.closeSettings() }
+    }
+
+    /// 详情区：设置是这里的一页，不是弹窗。
+    @ViewBuilder
+    private var detail: some View {
+        if nav.showsSettings {
+            SettingsView(settings: settings, onClose: { nav.closeSettings() })
+                .navigationTitle("设置")
+                .toolbar {
+                    // 返回按钮放在导航区（标题左侧），和系统「返回上一级」的位置一致。
+                    ToolbarItem(placement: .navigation) {
+                        Button {
+                            nav.closeSettings()
+                        } label: {
+                            Image(systemName: "chevron.backward")
+                        }
+                        .help("返回对话")
+                    }
+                }
+        } else {
+            ChatDetailView(
+                store: store,
+                settings: settings,
+                onOpenSettings: { nav.openSettings() }
+            )
         }
     }
 }

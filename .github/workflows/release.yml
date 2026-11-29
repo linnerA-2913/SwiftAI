@@ -35,7 +35,10 @@ jobs:
           # zip 根目录里直接是 SwiftAI.app：App 里的更新器解压后按这个名字找。
           ditto -c -k --keepParent "$APP" SwiftAI.zip
           shasum -a 256 SwiftAI.zip | tee SwiftAI.zip.sha256
-          ls -lh SwiftAI.zip
+          # 再打一个 dmg（手动安装用；更新器仍然读 zip）
+          hdiutil create -volname "SwiftAI" -srcfolder "$APP" -ov -format UDZO SwiftAI.dmg
+          shasum -a 256 SwiftAI.dmg | tee SwiftAI.dmg.sha256
+          ls -lh SwiftAI.zip SwiftAI.dmg
 
       - name: 上传到 Release
         uses: softprops/action-gh-release@v2
@@ -43,5 +46,7 @@ jobs:
           files: |
             SwiftAI.zip
             SwiftAI.zip.sha256
+            SwiftAI.dmg
+            SwiftAI.dmg.sha256
           generate_release_notes: true
           fail_on_unmatched_files: true

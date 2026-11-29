@@ -40,7 +40,14 @@ enum Keychain {
             guard let value = read(account: account, service: service, synchronizable: true)
                 ?? read(account: account, service: service, synchronizable: false) else { continue }
             deleteBoth(account: account, service: service)
-            write(value, account: account, service: service, synchronizable: synchronizable)
+            var status = write(value, account: account, service: service, synchronizable: synchronizable)
+            if status != errSecSuccess, synchronizable {
+                Perf.log("[keychain] 迁移到 iCloud 失败(\(status))，留在本机：\(account)")
+                status = write(value, account: account, service: service, synchronizable: false)
+            }
+            if status != errSecSuccess {
+                Perf.log("[keychain] 迁移写入失败(\(status))：\(account)")
+            }
         }
     }
 
@@ -58,9 +65,33 @@ enum Keychain {
     // MARK: - 读写
 
     static func set(_ value: String, for account: String) {
-        write(value, account: account, service: service, synchronizable: iCloudSync)
+        store(value, account: account)
+    }
+
+    /// 写入，并在 iCloud 形态写不进去时退回本机。
+    ///
+    /// `kSecAttrSynchronizable` 的条目要求 App 带 `keychain-access-groups` 之类的
+    /// 签名权限、且用户已登录 iCloud 钥匙串。签名不满足时 `SecItemAdd` 会返回
+    /// -34018（errSecMissingEntitlement）之类的错误——早先这些返回值被直接忽略，
+    /// 于是「登录成功、下次启动又要登录」：凭据根本没写进去。
+    private static func store(_ value: String, account: String) {
+        let wantsSync = iCloudSync
+        var status = write(value, account: account, service: service, synchronizable: wantsSync)
+
+        if status != errSecSuccess, wantsSync {
+            Perf.log("[keychain] iCloud 写入失败(\(status))，改存本机：\(account)")
+            status = write(value, account: account, service: service, synchronizable: false)
+            if status != errSecSuccess {
+                Perf.log("[keychain] 本机写入也失败(\(status))：\(account)")
+            }
+            return
+        }
+        if status != errSecSuccess {
+            Perf.log("[keychain] 写入失败(\(status))：\(account)")
+            return
+        }
         // 另一份形态不能留着：关掉同步后云端还躺着一份旧凭据是最糟的情况。
-        deleteVariant(account: account, service: service, synchronizable: !iCloudSync)
+        deleteVariant(account: account, service: service, synchronizable: !wantsSync)
     }
 
     static func get(_ account: String) -> String? {
@@ -101,17 +132,22 @@ enum Keychain {
         return query
     }
 
-    private static func write(_ value: String, account: String, service: String, synchronizable: Bool) {
+    @discardableResult
+    private static func write(
+        _ value: String,
+        account: String,
+        service: String,
+        synchronizable: Bool
+    ) -> OSStatus {
         let data = Data(value.utf8)
         let base = query(account: account, service: service, synchronizable: synchronizable)
         if SecItemCopyMatching(base as CFDictionary, nil) == errSecSuccess {
-            SecItemUpdate(base as CFDictionary, [kSecValueData as String: data] as CFDictionary)
-        } else {
-            var insert = base
-            insert[kSecValueData as String] = data
-            insert[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
-            SecItemAdd(insert as CFDictionary, nil)
+            return SecItemUpdate(base as CFDictionary, [kSecValueData as String: data] as CFDictionary)
         }
+        var insert = base
+        insert[kSecValueData as String] = data
+        insert[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
+        return SecItemAdd(insert as CFDictionary, nil)
     }
 
     private static func read(account: String, service: String, synchronizable: Bool) -> String? {

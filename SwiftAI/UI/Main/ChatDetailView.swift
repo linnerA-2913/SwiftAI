@@ -157,7 +157,14 @@ struct ChatDetailView: View {
         .background(Color(nsColor: .windowBackgroundColor))
         // 外部投递的文件（Finder 扩展 / swiftai:// URL）自动进附件栏：
         // onAppear 兜住「队列先到、视图后建」的情况，onChange 兜住窗口已开着的情况。
-        .onAppear { loadExternalFilesIfNeeded() }
+        .onAppear {
+            loadExternalFilesIfNeeded()
+            syncTitlebarEdge()
+        }
+        // 空状态 ↔ 有消息、切换会话：都要重新对一次（口袋是系统在布局时造的，
+        // 可能比视图晚一拍）。
+        .onChange(of: store.selectedID) { _, _ in syncTitlebarEdge() }
+        .onChange(of: store.selectedConversation?.messages.count ?? 0) { _, _ in syncTitlebarEdge() }
         // 切换会话：暂存当前草稿、还原目标会话的草稿，附件一律清空
         // （图片数据占内存，且很容易一不留神发到错误的会话）。
         .onChange(of: store.selectedID) { old, new in
@@ -208,6 +215,16 @@ struct ChatDetailView: View {
                 }
             }
         }
+    }
+
+    /// 空状态下屏蔽详情列标题栏底边那条硬线（见 `DetailTitlebarEdge`）。
+    private func syncTitlebarEdge() {
+        let empty = store.selectedConversation?.messages.isEmpty ?? true
+        DetailTitlebarEdge.setEmptyState(empty)
+        guard empty else { return }
+        // 口袋由系统在布局时创建：再补两次，确保它建出来之后也被处理。
+        DispatchQueue.main.async { DetailTitlebarEdge.setEmptyState(true) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { DetailTitlebarEdge.setEmptyState(true) }
     }
 
     // MARK: - 主区域

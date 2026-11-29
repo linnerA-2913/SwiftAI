@@ -34,6 +34,11 @@ mv "$BUILD/SwiftAI.app.zip" "$BUILD/SwiftAI-$VERSION.zip"
 mkdir -p "$BUILD/flat" && ditto -x -k "$BUILD/SwiftAI-$VERSION.zip" "$BUILD/flat"
 (cd "$BUILD/flat" && zip -qry "../SwiftAI.zip" .)
 
+# 顺手做一个 dmg：手动安装用（拖进 /Applications），更新器仍然用 zip。
+echo "==> 制作 dmg"
+hdiutil create -volname "SwiftAI" -srcfolder "$APP" -ov -format UDZO "$BUILD/SwiftAI.dmg" >/dev/null
+shasum -a 256 "$BUILD/SwiftAI.dmg" > "$BUILD/SwiftAI.dmg.sha256"
+
 echo "==> 完成"
-ls -la "$BUILD/SwiftAI.zip"
-shasum -a 256 "$BUILD/SwiftAI.zip" | awk '{print "sha256:", $1}'
+ls -la "$BUILD/SwiftAI.zip" "$BUILD/SwiftAI.dmg"
+shasum -a 256 "$BUILD/SwiftAI.zip" | awk '{print "zip sha256:", $1}'

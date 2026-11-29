@@ -1,4 +1,5 @@
 import AppKit
+import FinderSync
 import Carbon.HIToolbox
 import SwiftUI
 
@@ -8,12 +9,21 @@ struct SwiftAIApp: App {
 
     var body: some Scene {
         // 主窗口由 MainWindowController 用 AppKit 管理，浮层由 OverlayPanelController 管理。
-        // 这里保留一个空的 Settings 场景，让 `⌘,` 等系统行为有落点。
+        //
+        // 这个 `Settings` 场景只是为了让 App 有一个 Scene（SwiftUI 要求），
+        // 实际不会再被打开：下面的 `CommandGroup(replacing: .appSettings)` 把菜单里的
+        // 「设置…」换成主窗口内的一页，`⌘,` 也走那条路。
         Settings {
             SettingsView(settings: .shared)
                 .frame(width: 560, height: 620)
         }
         .commands {
+            // 设置：改成主窗口详情区里的一页，不再弹窗 / 不再开独立窗口。
+            CommandGroup(replacing: .appSettings) {
+                Button("设置…") { AppNavigation.shared.openSettings() }
+                    .keyboardShortcut(",", modifiers: .command)
+            }
+
             // 软件更新：放在「关于 SwiftAI」下面，和系统的检查更新位置一致。
             CommandGroup(after: .appInfo) {
                 Button("检查更新…") {
@@ -179,6 +189,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         Perf.log("[pocket] \(window.title): " + lines.joined(separator: " | "))
                     }
                 }
+            }
+        }
+
+        if Diag.flag("SWIFTAI_FINDER_DIAG") {
+            Perf.log("[finder] extensionEnabled=\(FIFinderSyncController.isExtensionEnabled)")
+            DistributedNotificationCenter.default().addObserver(
+                forName: NSNotification.Name("com.rayxu.SwiftAI.finderlog"),
+                object: nil,
+                queue: .main
+            ) { note in
+                let msg = (note.userInfo?["msg"] as? String) ?? "-"
+                Perf.log("[finder-ext] " + msg)
             }
         }
 
