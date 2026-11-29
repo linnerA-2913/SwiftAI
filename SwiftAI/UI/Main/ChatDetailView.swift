@@ -1,12 +1,23 @@
 import SwiftUI
 
 /// 单条消息。
-struct MessageRow: View {
+struct MessageRow: View, Equatable {
 
     let message: ChatMessage
     let isStreaming: Bool
     /// 正在生成时，正文来自这个轻量容器（只有它变化，不会带着整个窗口一起重绘）。
     var buffer: StreamingBuffer? = nil
+
+    /// 只比较「真正影响这一行长相」的三样东西。
+    ///
+    /// 流结束时会话数组整体变化（正文落地、`sessions` 清空），SwiftUI 会把列表里
+    /// **每一行**的 body 重新求值一遍——几十个气泡同时重建玻璃图层，主线程会卡住
+    /// 好几秒，看起来就是「回答结束后页面黑几秒」。声明相等性后，没变的行直接跳过。
+    static func == (lhs: MessageRow, rhs: MessageRow) -> Bool {
+        lhs.isStreaming == rhs.isStreaming
+            && lhs.buffer === rhs.buffer
+            && lhs.message == rhs.message
+    }
 
     var body: some View {
         // 显示层兜底：即使存档被旧构建写回旧格式，也实时把 `> 思考：` 引用块
@@ -39,15 +50,21 @@ struct MessageRow: View {
             }
 
         default:
-            Group {
+            VStack(alignment: .leading, spacing: 10) {
                 if isStreaming, let buffer {
                     StreamingAssistantRow(buffer: buffer, isError: message.isError)
+                } else if message.isError {
+                    // 整条回答就是一条错误：直接装进卡片，不再是裸红字。
+                    ErrorBlockView(text: message.text)
                 } else if !message.text.isEmpty {
                     MarkdownText(text: split?.body ?? message.text,
                                  sources: message.sources ?? [],
-                                 isError: message.isError,
                                  thinking: message.thinking ?? split?.thinking)
                         .textSelection(.enabled)
+                }
+                // 回答中途被中断：正文照常显示，说明单独一张卡片挂在下面。
+                if !message.isError, let note = message.errorNote {
+                    ErrorBlockView(text: note)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -64,14 +81,12 @@ struct StreamingAssistantRow: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             if buffer.text.isEmpty && buffer.sources.isEmpty && !buffer.hasThinking {
-                HStack(spacing: 6) {
-                    PulsingCursor(size: NSSize(width: 2.5, height: 14))
-                    Text("正在思考…")
-                        .font(.system(size: 13))
-                        .foregroundStyle(.tertiary)
-                }
-                .padding(.vertical, 4)
-                .transition(StreamMotion.insert)
+                // 普通文字 + iOS 7「滑动来解锁」式的扫光，比单个方块光标自然得多；
+                // 思考流一到就整体切到思考组件（下面的 transition 负责过渡）。
+                ShimmerLabel(text: "正在思考", fontSize: 13)
+                    .frame(height: 18)
+                    .padding(.vertical, 4)
+                    .transition(StreamMotion.insert)
             } else {
                 // 流式过程中就走完整渲染（与收尾后的排版完全一致）：
                 // 代码块、表格、公式、引用角标边收边排，结束时不会有"整段重排"的跳变。
@@ -84,8 +99,8 @@ struct StreamingAssistantRow: View {
             }
         }
         // 只在这两种「结构性」切换时开弹簧：占位提示 → 正文、思考区出现。
-        .animation(StreamMotion.spring, value: buffer.text.isEmpty)
-        .animation(StreamMotion.spring, value: buffer.hasThinking)
+        .animation(StreamMotion.settle, value: buffer.text.isEmpty)
+        .animation(StreamMotion.settle, value: buffer.hasThinking)
     }
 }
 
@@ -102,9 +117,10 @@ struct StreamingScrollFollower: View {
         Color.clear
             .frame(height: 0)
             .onChange(of: buffer.text) { _, _ in
-                // 滚动本身会带动整页布局与玻璃气泡重绘，限制在 4 次/秒。
+                // 跟着正文推送频率走（~12 次/秒）：之前 4 次/秒时，
+                // 内容是随着四次/秒的滚动一格一格往上跳的，那才是主要的顿挫感来源。
                 let now = Date()
-                guard now.timeIntervalSince(lastScroll) >= 0.25 else { return }
+                guard now.timeIntervalSince(lastScroll) >= 0.05 else { return }
                 lastScroll = now
                 proxy.scrollTo(bottomID, anchor: .bottom)
             }
@@ -127,6 +143,9 @@ struct ChatDetailView: View {
     /// Finder「发送到 SwiftAI」等外部入口投递进来的文件队列。
     @ObservedObject private var intake = IncomingIntake.shared
 
+    /// 每条会话各自的草稿（切走时暂存，切回来还原）。
+    @LocalState private var drafts: [UUID: String] = [:]
+
     private let bottomID = "chat.bottom"
 
     var body: some View {
@@ -139,6 +158,14 @@ struct ChatDetailView: View {
         // 外部投递的文件（Finder 扩展 / swiftai:// URL）自动进附件栏：
         // onAppear 兜住「队列先到、视图后建」的情况，onChange 兜住窗口已开着的情况。
         .onAppear { loadExternalFilesIfNeeded() }
+        // 切换会话：暂存当前草稿、还原目标会话的草稿，附件一律清空
+        // （图片数据占内存，且很容易一不留神发到错误的会话）。
+        .onChange(of: store.selectedID) { old, new in
+            if let old { drafts[old] = draft }
+            draft = new.flatMap { drafts[$0] } ?? ""
+            attachments = []
+            attachmentError = nil
+        }
         .onChange(of: intake.pendingURLs) { _, _ in loadExternalFilesIfNeeded() }
         // 标题交给系统标题栏：主标题＝会话名，副标题＝模型。
         // 窗口用 unified 工具栏样式，标题与按钮因此落在同一行。
@@ -195,46 +222,60 @@ struct ChatDetailView: View {
     }
 
     private func messages(_ conversation: Conversation) -> some View {
-        ScrollViewReader { proxy in
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 20) {
-                    ForEach(conversation.messages) { message in
-                        MessageRow(
-                            message: message,
-                            isStreaming: message.id == store.streamingMessageID,
-                            buffer: store.streamBuffer
-                        )
-                        .id(message.id)
-                        .transition(StreamMotion.insert)
+        // 每条会话自己的流式上下文（缓冲、心跳、任务都在里面）。
+        let session = store.session(for: conversation.id)
+        return GeometryReader { viewport in
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 20) {
+                        ForEach(conversation.messages) { message in
+                            MessageRow(
+                                message: message,
+                                isStreaming: message.id == session?.messageID,
+                                buffer: session?.buffer
+                            )
+                            // 行内容没变就不重算 body（见 MessageRow 的 == 实现）：
+                            // 流结束时只重绘真正变化的那一行，避免整屏气泡一起重建玻璃。
+                            .equatable()
+                            .id(message.id)
+                            .transition(StreamMotion.insert)
+                        }
+                        // 只在「这条会话自己正在生成」时跟随滚动：
+                        // 每条会话有独立缓冲，别的会话在后台生成不会拽动这一屏。
+                        if let session {
+                            StreamingScrollFollower(buffer: session.buffer, proxy: proxy, bottomID: bottomID)
+                        }
+                        Color.clear
+                            .frame(height: 1)
+                            .id(bottomID)
                     }
-                    StreamingScrollFollower(buffer: store.streamBuffer, proxy: proxy, bottomID: bottomID)
-                    Color.clear
-                        .frame(height: 1)
-                        .id(bottomID)
+                    .animation(StreamMotion.settle, value: conversation.messages.count)
+                    .padding(.horizontal, 28)
+                    .padding(.vertical, 22)
+                    // 内容至少要有一屏高：短会话因此不会贴到视口底部，
+                    // 长会话的高度本来就超过一屏，这条不起作用。
+                    .frame(minHeight: viewport.size.height, alignment: .top)
+                    .frame(maxWidth: 820)
+                    .frame(maxWidth: .infinity)
                 }
-                .animation(StreamMotion.rowSpring, value: conversation.messages.count)
-                .padding(.horizontal, 28)
-                .padding(.vertical, 22)
-                .frame(maxWidth: 820)
-                .frame(maxWidth: .infinity)
-            }
-            // 只用系统原生的滚动边缘效果，不叠任何自绘遮罩。
-            //
-            // 实测（见 README「遮罩」一节）：这套 AppKit 宿主窗口里 `.soft` 完全不生效——
-            // 同一份 demo 分别用 soft / 默认跑，视图树逐个类名 diff 完全一致，
-            // NSScrollPocket 里的 PocketMask / PocketBlur 始终 hidden + alpha 0；
-            // 换成 NSHostingController、去掉导航容器、甚至换成 SwiftUI WindowGroup 场景都一样。
-            // 所以顶部这条（工具栏行）退回 native 的 `.hard`，底部（对话台行）保留 `.soft`。
-            .onChange(of: conversation.messages.count) { _, _ in
-                proxy.scrollTo(bottomID, anchor: .bottom)
-            }
-            // 注意：这里**不**再监听最后一条消息的正文。流式期间每一次增量都滚一次，
-            // 等于每秒十几次整页布局 + 玻璃气泡重绘；跟随滚动统一交给
-            // StreamingScrollFollower（4 次/秒）就够了。
-            .onChange(of: store.selectedID) { _, _ in
-                proxy.scrollTo(bottomID, anchor: .bottom)
+                // 初始锚点固定在底部：
+                // - 短会话内容 = 一屏高，顶部对齐，看起来就是贴顶；
+                // - 长会话第一帧就落在最底部，切换时没有「先顶部再跳下去」。
+                .defaultScrollAnchor(.bottom)
+                // 新消息追加时跟到底部（切换会话不会触发它——视图是重建的）。
+                .onChange(of: conversation.messages.count) { _, _ in
+                    proxy.scrollTo(bottomID, anchor: .bottom)
+                }
+                // 注意：这里**不**再监听最后一条消息的正文。流式期间每一次增量都滚一次，
+                // 等于每秒十几次整页布局 + 玻璃气泡重绘；跟随滚动统一交给
+                // StreamingScrollFollower（4 次/秒）就够了。
             }
         }
+        // 每个会话一套独立的滚动视图。
+        //
+        // 否则滚动位置会在会话之间继承：从长会话切到短会话时，旧的偏移超出新内容高度，
+        // 屏幕上就是一片空白，直到 scrollTo 兜底跑完——快速切换时尤其明显。
+        .id(conversation.id)
     }
 
     private var emptyState: some View {
@@ -260,7 +301,7 @@ struct ChatDetailView: View {
         if settings.isConfigured(for: store.selectedProvider) {
             ComposerView(
                 text: $draft,
-                isStreaming: store.isStreaming,
+                isStreaming: store.isStreamingSelected,
                 placeholder: "给 SwiftAI 发消息…",
                 attachments: attachments,
                 onAddAttachment: pickAttachments,

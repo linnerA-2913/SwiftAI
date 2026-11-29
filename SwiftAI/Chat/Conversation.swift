@@ -15,6 +15,9 @@ struct ChatMessage: Identifiable, Codable, Hashable, Sendable {
     var createdAt: Date = Date()
     /// 请求失败时把错误原文作为一条 assistant 消息展示，方便排错。
     var isError: Bool = false
+    /// 回答中途被中断（看门狗 / 网络错误 / 用户停止）时的说明。
+    /// 单独存一个字段，界面上才能把它渲染成容器卡片，而不是拼在正文里的红字。
+    var errorNote: String?
     /// 这条用户消息带了哪些附件（只用于显示文件名）。
     var attachmentNames: [String]?
     /// 附件正文：不显示，只在发请求时拼进提示词。

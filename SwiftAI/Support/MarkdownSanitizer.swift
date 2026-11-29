@@ -43,8 +43,10 @@ enum MarkdownSanitizer {
     static func line(_ raw: String) -> String? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return raw }
-        // 刚输出 "`"、"``"、"~~~" 的前半截，或孤零零的 "##"：先藏起来，等内容到齐。
-        if trimmed.count <= 3, trimmed.allSatisfy({ $0 == "`" || $0 == "~" }) { return nil }
+        // 刚输出 "`" / "``" 这种半截围栏，或孤零零的 "##"：先藏起来，等内容到齐。
+        // 注意**不能**隐藏完整的 "```"——那是合法的围栏（很多模型不带语言标记），
+        // 藏掉它会导致整段代码块塌成正文。
+        if trimmed.count <= 2, trimmed.allSatisfy({ $0 == "`" || $0 == "~" }) { return nil }
         if trimmed.count <= 6, trimmed.allSatisfy({ $0 == "#" }) { return nil }
         return raw
     }

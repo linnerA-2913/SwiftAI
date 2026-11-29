@@ -5,9 +5,12 @@ import SwiftUI
 struct SettingsView: View {
 
     @ObservedObject var settings: ProviderSettingsStore
+    @ObservedObject private var updater = UpdateChecker.shared
     @Environment(\.dismiss) private var dismiss
 
     @LocalState private var isTesting = false
+    /// iCloud 钥匙串同步开关（直接读写 `Keychain.iCloudSync`，切换时即时搬迁条目）。
+    @LocalState private var iCloudKeychain = Keychain.iCloudSync
     @LocalState private var testResult: String?
     @LocalState private var testSucceeded = false
     @LocalState private var showManual = false
@@ -111,6 +114,27 @@ struct SettingsView: View {
                 }
             }
 
+            Section("安全") {
+                Toggle("通过 iCloud 钥匙串同步登录态", isOn: $iCloudKeychain)
+                Text("开启后，登录凭据（token / Cookie）会用 iCloud 钥匙串加密同步到同一 Apple 账号的其它设备，"
+                     + "不必每台机器重新登录。关闭时会立刻把条目改回只存本机。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Section("更新") {
+                HStack {
+                    Text("当前版本 \(updater.displayVersion)")
+                    Spacer()
+                    Button("检查更新") {
+                        Task { await updater.check() }
+                    }
+                    .disabled(updater.state == .checking)
+                }
+                updateStatus
+            }
+
             Section {
                 HStack(spacing: 10) {
                     Button("测试连接") { test() }
@@ -129,6 +153,8 @@ struct SettingsView: View {
         }
         .formStyle(.grouped)
         // 没有「完成」按钮：改动即时生效，关窗就落盘。
+        .onChange(of: iCloudKeychain) { _, value in Keychain.iCloudSync = value }
+        .onAppear { iCloudKeychain = Keychain.iCloudSync }
         .onDisappear { settings.persist() }
         // 但浮层里是以 sheet 打开的，没有关闭红绿灯，所以留一个隐形的 Esc 通道。
         .background {
@@ -218,6 +244,65 @@ struct SettingsView: View {
     }
 
     // MARK: - 测试
+
+    /// 更新状态：一行说明 +（有新版本时）安装按钮。
+    @ViewBuilder
+    private var updateStatus: some View {
+        switch updater.state {
+        case .idle:
+            Text("启动时会自动检查一次。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        case .checking:
+            HStack(spacing: 6) {
+                ProgressView().controlSize(.small)
+                Text("正在检查…").font(.caption).foregroundStyle(.secondary)
+            }
+        case .upToDate(let version):
+            Text("已是最新（\(version)）。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        case .available(let release):
+            VStack(alignment: .leading, spacing: 6) {
+                Text("发现新版本 \(release.version)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                HStack(spacing: 10) {
+                    Button("下载并安装") {
+                        Task { await updater.downloadAndInstall(release) }
+                    }
+                    Button("查看说明") {
+                        NSWorkspace.shared.open(release.pageURL)
+                    }
+                }
+                if !release.notes.isEmpty {
+                    Text(release.notes.prefix(300))
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        case .downloading(let percent):
+            HStack(spacing: 6) {
+                ProgressView().controlSize(.small)
+                Text("正在下载… \(percent)%").font(.caption).foregroundStyle(.secondary)
+            }
+        case .installing:
+            HStack(spacing: 6) {
+                ProgressView().controlSize(.small)
+                Text("正在安装，App 会自行重启…").font(.caption).foregroundStyle(.secondary)
+            }
+        case .failed(let message):
+            VStack(alignment: .leading, spacing: 4) {
+                Text("检查失败：\(message)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Button("重试") { Task { await updater.check() } }
+                    .controlSize(.small)
+            }
+        }
+    }
 
     private func test() {
         settings.persist()

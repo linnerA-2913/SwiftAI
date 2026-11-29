@@ -10,14 +10,19 @@ struct SidebarView: View {
     @LocalState private var renameText: String = ""
 
     var body: some View {
-        // 搜索栏放进系统的 `safeAreaBar`：系统会把它当成侧栏顶部的浮动条，
-        // 列表滚到它下面时由系统自己画软边缘（NSScrollPocket），不再自绘渐变蒙版。
-        // 之前那层 `.mask` 线性渐变是手搓的替代品，观感一眼假，已删除。
+        // 顶部承载用 `safeAreaInset`，**不是** `safeAreaBar`。
+        //
+        // 实测（见 HANDOFF.md §3）：bar 会因为条里存在玻璃而被系统切成硬遮罩；
+        // 换成 inset 后这条区域的边缘效果恢复成柔和过渡（PocketMask/PocketBlur 的
+        // alpha 从 1.00 掉到 0.90 附近，内容不再被硬裁），搜索框与 tab 的视觉一点没变。
         list
-            .safeAreaBar(edge: .top, alignment: .leading, spacing: 0) {
-                SearchField(text: $store.searchText)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
+            .safeAreaInset(edge: .top, spacing: 0) {
+                VStack(spacing: 8) {
+                    SearchField(text: $store.searchText)
+                    ProviderSwitch(store: store)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
             }
     }
 
@@ -27,8 +32,8 @@ struct SidebarView: View {
         // 选中态改由玻璃自己上色，点击/右键菜单/分组全部保留。
         List {
             // 搜索没命中时给一句系统样式的说明（和「天气」搜索无结果一致）。
-            if store.groups.isEmpty, !store.searchText.isEmpty {
-                ContentUnavailableView.search(text: store.searchText)
+            if store.groups.isEmpty, !store.activeSearchText.isEmpty {
+                ContentUnavailableView.search(text: store.activeSearchText)
                     .listRowSeparator(.hidden)
             }
 
@@ -39,6 +44,7 @@ struct SidebarView: View {
                             conversation: conversation,
                             isSelected: store.selectedID == conversation.id
                         )
+                        .equatable()
                         .onTapGesture { store.select(conversation.id) }
                         .contextMenu {
                             Button("重命名…") {
@@ -73,10 +79,18 @@ struct SidebarView: View {
 /// 卡片用的是系统液态玻璃 `.regular`，形状指定为 16pt 连续曲率圆角；
 /// 不叠自绘填充、描边或渐变，浅色/深色模式与背后的侧栏材质都由系统处理。
 /// 列表本身仍是 `.sidebar` 样式的 `List`，选中、键盘、右键菜单都归系统管。
-private struct ConversationCard: View {
+private struct ConversationCard: View, Equatable {
 
     let conversation: Conversation
     let isSelected: Bool
+
+    /// 只有标题、时间、选中态会改变这一行的长相；正文/来源变化不该让所有卡片重建玻璃。
+    static func == (lhs: ConversationCard, rhs: ConversationCard) -> Bool {
+        lhs.isSelected == rhs.isSelected
+            && lhs.conversation.id == rhs.conversation.id
+            && lhs.conversation.title == rhs.conversation.title
+            && lhs.conversation.updatedAt == rhs.conversation.updatedAt
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
@@ -107,6 +121,10 @@ private struct ConversationCard: View {
         // 侧栏 List 自带约 16pt 的行内边距；用负值抵掉，让卡片铺满行容器
         // （左右只留 6pt 余量），行与行之间回到 3pt。
         .listRowInsets(EdgeInsets(top: 3, leading: -10, bottom: 3, trailing: -10))
+        // 让卡片与顶部搜索框 / 开关**等宽**（实测：开关 244pt、卡片 232pt，差 12pt）。
+        // 注意：`listRowInsets` 的负值到 -10 左右就被 List 夹住了，再负也不变宽；
+        // 所以改用负的 `padding`——它不受 List 夹取，能真的往外扩。
+        .padding(.horizontal, -6)
         .listRowSeparator(.hidden)
     }
 

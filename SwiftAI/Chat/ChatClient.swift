@@ -20,6 +20,8 @@ struct ChatRequest: Sendable {
     var bodyTemplate: String?
     /// 随最后一条用户消息一起发出去的图片（JPEG），只有支持看图的通道会用到。
     var images: [Data] = []
+    /// 这条流自己的心跳（并行多条流时各算各的；为空时退化为全局心跳）。
+    var heartbeat: StreamHeartbeat?
 }
 
 extension URL {

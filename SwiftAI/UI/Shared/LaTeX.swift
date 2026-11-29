@@ -504,7 +504,12 @@ enum MathRenderer {
         init(_ value: MathImage?) { self.value = value }
     }
 
-    private static let cache = NSCache<NSString, CacheEntry>()
+    private static let cache: NSCache<NSString, CacheEntry> = {
+        let cache = NSCache<NSString, CacheEntry>()
+        // 公式图很小，但行内公式数量可以很多；给个上限防止无限增长。
+        cache.countLimit = 400
+        return cache
+    }()
 
     /// 公式是否值得走排版（粗判：含反斜杠或上下标/花括号）。
     static func looksLikeMath(_ text: String) -> Bool {

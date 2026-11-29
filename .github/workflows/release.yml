@@ -1,0 +1,47 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    # 工程用的是 macOS 26 SDK（液态玻璃 / NSScrollPocket），需要带 Xcode 26 的镜像。
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 工具链
+        run: xcodebuild -version
+
+      - name: 构建 Release
+        run: |
+          xcodebuild -project SwiftAI.xcodeproj -scheme SwiftAI -configuration Release \
+            -derivedDataPath build/dd \
+            CODE_SIGN_IDENTITY="-" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=YES \
+            build
+
+      - name: 签名并打包
+        run: |
+          set -euo pipefail
+          APP="build/dd/Build/Products/Release/SwiftAI.app"
+          test -d "$APP"
+          codesign --force --deep --sign - "$APP"
+          # zip 根目录里直接是 SwiftAI.app：App 里的更新器解压后按这个名字找。
+          ditto -c -k --keepParent "$APP" SwiftAI.zip
+          shasum -a 256 SwiftAI.zip | tee SwiftAI.zip.sha256
+          ls -lh SwiftAI.zip
+
+      - name: 上传到 Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            SwiftAI.zip
+            SwiftAI.zip.sha256
+          generate_release_notes: true
+          fail_on_unmatched_files: true

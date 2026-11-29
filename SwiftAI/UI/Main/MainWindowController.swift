@@ -18,6 +18,11 @@ final class MainWindowController: NSObject, NSWindowDelegate {
     func show() {
         if window == nil { makeWindow() }
         NSApp.activate(ignoringOtherApps: true)
+        // 窗口缩到 Dock 里时 `makeKeyAndOrderFront` 不会把它还原回来，
+        // 表现为「点 Dock 图标 / 按 ⌥Space 没反应」，必须显式 deminiaturize。
+        if let window, window.isMiniaturized {
+            window.deminiaturize(nil)
+        }
         window?.makeKeyAndOrderFront(nil)
     }
 
@@ -52,7 +57,11 @@ final class MainWindowController: NSObject, NSWindowDelegate {
         window.minSize = NSSize(width: 880, height: 560)
         window.tabbingMode = .disallowed
         window.setFrameAutosaveName("SwiftAIMainWindow")
-        window.center()
+        // 先把上次的位置/尺寸还原回来；只有第一次启动（没有保存帧）才居中。
+        // 之前无条件 center() 会把恢复出来的位置立刻覆盖掉，等于从不记忆窗口位置。
+        if !window.setFrameUsingName("SwiftAIMainWindow") {
+            window.center()
+        }
 
         window.contentView = NSHostingView(
             rootView: MainWindowView(store: .shared, settings: .shared)

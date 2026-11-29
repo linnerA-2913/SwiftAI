@@ -79,6 +79,30 @@ final class WebBridge: NSObject {
         body: Any,
         headers: [String: String]
     ) async throws -> [String: Any] {
+        var attempt = 0
+        while true {
+            do {
+                return try await postJSONOnce(origin: origin, path: path, body: body, headers: headers)
+            } catch {
+                // 浏览器侧失败（`TypeError: Load failed` 等）：页面多半被回收/导航走，
+                // 重载站点后重试一次即可。建会话这类关键请求走这里，值得多一层保险。
+                if attempt == 0, Self.isPageLoadFailure(error) {
+                    attempt += 1
+                    StreamLog.note("bridge postJSON: 页面加载失败，重载站点重试")
+                    invalidatePage(origin: origin)
+                    continue
+                }
+                throw error
+            }
+        }
+    }
+
+    private func postJSONOnce(
+        origin: String,
+        path: String,
+        body: Any,
+        headers: [String: String]
+    ) async throws -> [String: Any] {
         try await ensureLoaded(origin: origin)
         guard let webView else {
             throw ChatError.server(status: -1, message: "浏览器通道未就绪")
@@ -119,7 +143,12 @@ final class WebBridge: NSObject {
     // MARK: - 页面准备
 
     private func ensureLoaded(origin: String) async throws {
-        if readyOrigin == origin, webView != nil { return }
+        // 缓存不能只看 `readyOrigin`：网页进程被回收、页面被导航走之后，
+        // webView 还活着但里面已经不是那个站点了。此时发 fetch 会是跨域/空页面，
+        // 直接抛 `TypeError: Load failed`。所以这里再核对一次真实 URL。
+        if readyOrigin == origin, let webView,
+           webView.url?.absoluteString.hasPrefix(origin) == true { return }
+        if readyOrigin == origin { readyOrigin = nil }
 
         if webView == nil { build() }
         guard let webView else {
@@ -153,6 +182,29 @@ final class WebBridge: NSObject {
             throw ChatError.server(status: -1, message: "浏览器通道无法加载 \(origin)（检查网络或地址）")
         }
         readyOrigin = origin
+        if Perf.enabled {
+            let href = (try? await webView.evaluateJavaScript("location.href")) as? String ?? "?"
+            Perf.log("[bridge] 页面就绪 \(href)")
+        }
+    }
+
+    /// 作废「页面已就绪」的缓存，让下一次请求重新加载站点页面。
+    ///
+    /// `TypeError: Load failed` 基本都是 WebKit 层失败（网页进程被回收、页面被导航走、
+    /// 网络瞬断），站点页面重新加载一次就恢复；重试前先调用这里。
+    func invalidatePage(origin: String? = nil) {
+        guard origin == nil || readyOrigin == origin else { return }
+        readyOrigin = nil
+        webView?.stopLoading()
+        Perf.log("[bridge] 页面缓存已作废，下次请求重新加载站点")
+    }
+
+    /// 这类错误来自浏览器侧（fetch 直接 reject），跟风控/参数无关，重试有意义。
+    static func isPageLoadFailure(_ error: Error) -> Bool {
+        let text = ((error as? ChatError).map { "\($0)" } ?? error.localizedDescription).lowercased()
+        let keys = ["load failed", "typeerror", "网络连接已中断", "the network connection was lost",
+                    "could not connect", "timed out", "not connected"]
+        return keys.contains { text.contains($0) }
     }
 
     private func build() {

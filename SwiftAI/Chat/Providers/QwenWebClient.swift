@@ -462,6 +462,8 @@ struct QwenWebClient: ChatClient {
         continuation: AsyncThrowingStream<String, Error>.Continuation,
         startedAt: Date
     ) async throws {
+        // 每条流各有心跳（并行时不能用全局的）。
+        let heartbeat = request.heartbeat ?? StreamHeartbeat.shared
         var got = false
         var sawFinish = false
         var gotFirstFrame = false
@@ -541,7 +543,7 @@ struct QwenWebClient: ChatClient {
 
         func consume(_ object: [String: Any], status: Int, mayContainSources: Bool) throws {
             // 任何一帧都算「服务端还活着」（含检索/思考帧），供看门狗判断是否真卡死。
-            StreamHeartbeat.shared.touch()
+            heartbeat.touch()
             if !gotFirstFrame {
                 gotFirstFrame = true
                 mark("首个 SSE 帧")
@@ -699,8 +701,9 @@ struct QwenWebClient: ChatClient {
                 if sawFinish { break }
                 // 联网搜索时千问会一直推 content 为空的心跳帧、从不发 finished：
                 // 正文已经 25 秒没长过就当作结束，别让界面永远转圈。
-                if gotFirstContent, Date().timeIntervalSince(lastBodyAt) > 25 {
-                    mark("正文静默 25s，主动收尾")
+                if gotFirstContent, Date().timeIntervalSince(lastBodyAt) > 45 {
+                    mark("正文静默 45s，主动收尾")
+                    StreamLog.note("qwen direct: 正文静默 45s 收尾 frames=\(heartbeat.frameCount)")
                     break
                 }
             }
@@ -715,19 +718,47 @@ struct QwenWebClient: ChatClient {
 
             let origin = base.originString
             let escaped = chatID.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? chatID
-            let stream = await WebBridge.shared.stream(
-                origin: origin,
-                path: chatPath + "?chat_id=" + escaped,
-                body: payload,
-                headers: headers
-            )
-            for try await event in stream {
-                guard let object = SSE.jsonObject(event.data) else { continue }
-                try consume(object, status: 200, mayContainSources: event.data.contains("url"))
-                if sawFinish { break }
-                if gotFirstContent, Date().timeIntervalSince(lastBodyAt) > 25 {
-                    mark("正文静默 25s，主动收尾")
+            var loadAttempt = 0
+            while true {
+                do {
+                    let stream = await WebBridge.shared.stream(
+                        origin: origin,
+                        path: chatPath + "?chat_id=" + escaped,
+                        body: payload,
+                        headers: headers
+                    )
+                    for try await event in stream {
+                        guard let object = SSE.jsonObject(event.data) else { continue }
+                        try consume(object, status: 200, mayContainSources: event.data.contains("url"))
+                        if sawFinish { break }
+                        if gotFirstContent, Date().timeIntervalSince(lastBodyAt) > 45 {
+                            mark("正文静默 45s，主动收尾")
+                            StreamLog.note("qwen bridge: 正文静默 45s 收尾 frames=\(heartbeat.frameCount)")
+                            break
+                        }
+                    }
                     break
+                } catch {
+                    let text = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+                    let browserFailure = Self.looksLikeBrowserLoadFailure(text)
+                    // 一个字都没收到 + 浏览器侧失败：多半是隐藏 WebView 的页面被回收 /
+                    // 被导航走，导致 fetch 变成跨域空页面（`TypeError: Load failed`）。
+                    // 重新加载站点页面后重试一次，这类失败基本上一次就好。
+                    if browserFailure, !got, loadAttempt == 0 {
+                        loadAttempt += 1
+                        mark("页面加载失败，重载站点后重试")
+                        StreamLog.note("qwen bridge: \(text.prefix(60))，重载站点重试")
+                        await WebBridge.shared.invalidatePage(origin: origin)
+                        continue
+                    }
+                    if browserFailure {
+                        throw ChatError.server(
+                            status: -1,
+                            message: "浏览器通道加载失败（\(text)）。已重载 Qwen 页面重试仍失败——"
+                                + "检查网络，或到设置里重新登录 Qwen。"
+                        )
+                    }
+                    throw error
                 }
             }
         }
@@ -737,6 +768,14 @@ struct QwenWebClient: ChatClient {
         }
         mark("流结束")
         continuation.finish()
+    }
+
+    /// 浏览器侧（fetch 直接 reject）的失败：跟风控/参数无关，重载页面有意义。
+    private static func looksLikeBrowserLoadFailure(_ text: String) -> Bool {
+        let lower = text.lowercased()
+        let keys = ["load failed", "typeerror", "网络连接已中断", "the network connection was lost",
+                    "could not connect", "not connected", "timed out"]
+        return keys.contains { lower.contains($0) }
     }
 
     /// 把服务端错误翻译成「下一步该做什么」。

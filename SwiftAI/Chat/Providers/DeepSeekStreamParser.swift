@@ -30,6 +30,8 @@ struct DeepSeekStreamParser {
     private var lastFragmentType = "RESPONSE"
     /// 最近一次输出过的片段下标：用来判断「同一个片段的类型延续」还是「新片段」。
     private var lastEmittedIndex: Int?
+    /// 从工具碎片里「救回来」的正文（有序、上限 32 条），用于识别随后可能的重复重发。
+    private var failOpenTexts: [String] = []
     private var emittedThinking = false
     private var emittedResponse = false
     private var closedThinking = false
@@ -182,8 +184,24 @@ struct DeepSeekStreamParser {
         if let index = indexFor(path) { lastEmittedIndex = index }
 
         // 联网搜索时的 SEARCH / TOOL_SEARCH / TOOL_OPEN 碎片，其 content 是结果 JSON
-        // 或中文进度描述，都不是回答正文，一律吞掉。
-        if Self.isToolFragment(resolvedType) { return [] }
+        // 或中文进度描述，正常都该吞掉。
+        //
+        // 但搜索多轮时服务端会把「继续写的正文」挂在同一个 `-1` 路径下、且不带 type，
+        // 这时它会被继承成工具类型，一刀切就会把回答截断——正是「一开搜索就断流」的形态。
+        // 所以这里做一次保守放行：正文已经开始后，只要这段文本既不像 JSON
+        // 也不像检索进度，就当正文收下。
+        var fromFailOpen = false
+        if Self.isToolFragment(resolvedType) {
+            guard emittedResponse, !Self.looksLikeToolPayload(text) else { return [] }
+            // 记下这段被「救回来」的正文：万一服务端稍后又把它以 RESPONSE 碎片重发一遍，
+            // 这里能认出重复，避免同一段文字出现两次。
+            let normalized = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !normalized.isEmpty, !failOpenTexts.contains(normalized) else { return [] }
+            failOpenTexts.append(normalized)
+            if failOpenTexts.count > 32 { failOpenTexts.removeFirst() }
+            resolvedType = "RESPONSE"
+            fromFailOpen = true
+        }
 
         // 去重表统一按「片段下标」做键：数组里追加的片段用的是 `f0`、`f1`，
         // 随后服务端可能改成 `fragments/-1/content` 推同一个片段，两者必须落到同一个键上，
@@ -219,6 +237,10 @@ struct DeepSeekStreamParser {
         // 服务端偶发把搜索进度塞进 RESPONSE 碎片，这里按内容兜底拦住。
         if !emittedResponse, Self.looksLikeSearchProgress(fresh) { return [] }
         guard !fresh.isEmpty else { return [] }
+        // 已经从工具碎片里救回来过的正文，不要在 RESPONSE 重发时再来一遍
+        // （本次自己就是那次「救回来」，跳过这条检查）。
+        if !fromFailOpen,
+           failOpenTexts.contains(fresh.trimmingCharacters(in: .whitespacesAndNewlines)) { return [] }
 
         var output: [String] = []
         if emittedThinking && !closedThinking {
@@ -276,6 +298,17 @@ struct DeepSeekStreamParser {
         if path.hasSuffix("/fragments") || path.hasSuffix("response/fragments") { return true }
         if path.hasSuffix("/content") || path == "content" { return true }
         return false
+    }
+
+    /// 工具碎片的典型载荷：结果 JSON、或「正在检索…」这类进度描述。
+    /// 用来把「误标成工具碎片的正文字」区分出来。
+    private static func looksLikeToolPayload(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return true }
+        if trimmed.hasPrefix("{") || trimmed.hasPrefix("[") { return true }
+        if trimmed.contains("\"url\"") || trimmed.contains("\"title\"") { return true }
+        if trimmed.contains("http://") || trimmed.contains("https://") { return true }
+        return looksLikeSearchProgress(trimmed)
     }
 
     private static func isToolFragment(_ type: String) -> Bool {

@@ -51,6 +51,14 @@ struct DeepSeekWebClient: ChatClient {
         }
     }
 
+    /// 浏览器侧（fetch 直接 reject）的失败：跟风控/参数无关，重载页面有意义。
+    private static func looksLikeBrowserLoadFailure(_ text: String) -> Bool {
+        let lower = text.lowercased()
+        let keys = ["load failed", "typeerror", "网络连接已中断", "the network connection was lost",
+                    "could not connect", "not connected", "timed out"]
+        return keys.contains { lower.contains($0) }
+    }
+
     /// 通道级失败：首字节超时、网关黑洞、5xx。这类错误换一条通道往往就好，
     /// 以前只对 401/403 回退，结果「直连被拦」会直接把错误抛给用户。
     private static func isTransportFailure(_ error: Error) -> Bool {
@@ -290,17 +298,24 @@ struct DeepSeekWebClient: ChatClient {
 
         var got = false
         var collector = SearchReferenceCollector()
+        // 每条流各有心跳（并行时不能用全局的，否则一条活着会掩盖另一条已死）。
+        let heartbeat = request.heartbeat ?? StreamHeartbeat.shared
         /// 最近一次真正产出内容的时刻。用来识别「连接还活着、心跳还在来，
         /// 但正文再也不长了」——联网搜索里这种情况会把界面永远挂在生成中。
         var lastOutputAt = Date()
 
         func consume(event: String?, data: String, status: Int) throws {
             // 任何一帧都算「服务端还活着」，哪怕这一帧只是搜索进度 / 思考碎片。
-            StreamHeartbeat.shared.touch()
+            heartbeat.touch()
             guard let object = SSE.jsonObject(data) else { return }
             let deltas = parser.handle(event: event, json: object)
             if let failure = parser.failure {
-                throw ChatError.server(status: status, message: failure)
+                // 搜索阶段的 hint 可能只是「某一轮检索失败」，服务端随后还会继续；
+                // 正文已经开始时直接抛错会把好回答截断。这里先记日志，没出正文才当致命。
+                StreamLog.note("deepseek hint: \(failure.prefix(60)) got=\(got)")
+                if !got {
+                    throw ChatError.server(status: status, message: failure)
+                }
             }
             // 搜索结果和正文在同一条流里，但结果落在独立的 SEARCH / TOOL_SEARCH /
             // TOOL_OPEN 碎片中。先发出来源标记行，气泡在正文出现前就能显示引用块。
@@ -361,9 +376,13 @@ struct DeepSeekWebClient: ChatClient {
                 if payload == "[DONE]" { break }
                 try consume(event: eventName, data: payload, status: status)
                 eventName = nil
-                // 连接没断、但内容已经 30 秒没长过：当作结束，保留已收到的部分。
-                if got, Date().timeIntervalSince(lastOutputAt) > 30 {
-                    Perf.log("[deepseek] 正文静默 30s，主动收尾")
+                // 只在「一个帧都不来」时收尾。
+                //
+                // 搜索多轮时服务端几十秒不吐正文是正常的（检索进度帧还在到），
+                // 之前按「正文静默 30s」判断，会把正在写的回答拦腰截断。
+                let idleFrames = heartbeat.idleSeconds(since: lastOutputAt)
+                if idleFrames > 60 {
+                    StreamLog.note("deepseek: \(Int(idleFrames))s 无任何帧，收尾 frames=\(heartbeat.frameCount)")
                     break
                 }
             }
@@ -373,14 +392,31 @@ struct DeepSeekWebClient: ChatClient {
             headers["x-ds-pow-response"] = powHeader
 
             let origin = base.originString
-            let stream = await WebBridge.shared.stream(
-                origin: origin,
-                path: "/api/v0/chat/completion",
-                body: body,
-                headers: headers
-            )
-            for try await event in stream {
-                try consume(event: event.event, data: event.data, status: 200)
+            var loadAttempt = 0
+            while true {
+                do {
+                    let stream = await WebBridge.shared.stream(
+                        origin: origin,
+                        path: "/api/v0/chat/completion",
+                        body: body,
+                        headers: headers
+                    )
+                    for try await event in stream {
+                        try consume(event: event.event, data: event.data, status: 200)
+                    }
+                    break
+                } catch {
+                    let text = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+                    let browserFailure = Self.looksLikeBrowserLoadFailure(text)
+                    // 同 Qwen：一个字没收到 + 浏览器侧失败 → 重载站点页面后重试一次。
+                    if browserFailure, !got, loadAttempt == 0 {
+                        loadAttempt += 1
+                        StreamLog.note("deepseek bridge: \(text.prefix(60))，重载站点重试")
+                        await WebBridge.shared.invalidatePage(origin: origin)
+                        continue
+                    }
+                    throw error
+                }
             }
         }
 

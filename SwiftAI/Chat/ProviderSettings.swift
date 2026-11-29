@@ -237,9 +237,28 @@ final class ProviderSettingsStore: ObservableObject {
     /// 当前服务商是否已经可以发请求。
     var isConfigured: Bool { isConfigured(for: kind) }
 
+    /// 「这条通道有没有配好凭据」的缓存。
+    ///
+    /// `isConfigured(for:)` 对非当前通道要读钥匙串（Security 框架调用，毫秒级、还跨进程），
+    /// 而它在 `ProviderSwitch` 与输入区的 body 里被反复求值——开关每渲染一次就查两次钥匙串。
+    /// 缓存后只在凭据真的变化时作废（见 `invalidateConfiguredCache()`）。
+    private var configuredCache: [ProviderKind: Bool] = [:]
+
+    /// 凭据变化后调用：登录、抓包接管、保存设置、切换 iCloud 同步都会改钥匙串。
+    func invalidateConfiguredCache() {
+        configuredCache.removeAll()
+    }
+
     /// 指定模式是否已经配好凭据（对话绑定的模式可能不是当前设置里的那个）。
     func isConfigured(for provider: ProviderKind) -> Bool {
         if provider == kind { return configuredCurrent }
+        if let hit = configuredCache[provider] { return hit }
+        let value = computeConfigured(for: provider)
+        configuredCache[provider] = value
+        return value
+    }
+
+    private func computeConfigured(for provider: ProviderKind) -> Bool {
         switch provider {
         case .mock:
             return true
@@ -287,6 +306,7 @@ final class ProviderSettingsStore: ObservableObject {
         } else {
             Keychain.set(token, for: "provider.\(kind.rawValue)")
         }
+        invalidateConfiguredCache()
         if cookies.isEmpty {
             Keychain.delete("cookies.\(kind.rawValue)")
         } else {

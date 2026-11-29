@@ -16,21 +16,38 @@ final class ChatStore: ObservableObject {
 
     @Published private(set) var conversations: [Conversation] = []
     @Published var selectedID: UUID?
-    @Published var searchText: String = ""
+    @Published var searchText: String = "" {
+        didSet { if searchText != oldValue { scheduleSearchFilter() } }
+    }
 
-    /// 正在流式生成的 assistant 消息 id（用于显示光标与"停止"按钮）。
-    @Published private(set) var streamingMessageID: UUID?
-    @Published private(set) var isStreaming = false
+    /// 实际用于过滤的关键词（比输入框滞后约 140ms）。
+    ///
+    /// 每敲一个字就重扫所有会话的全部消息，长回答一多就是肉眼可见的卡顿；
+    /// 停顿一下再算，输入的手感立刻回来。
+    @Published private(set) var activeSearchText: String = ""
+
+    /// 每条会话各自一条流（可以并行：在 B 发消息不会打断 A 的后台生成）。
+    @Published private(set) var sessions: [UUID: StreamSession] = [:]
     @Published var lastError: String?
 
-    /// 正在生成的那条消息的增量（单独发布，避免每个 token 重建整个窗口）。
-    let streamBuffer = StreamingBuffer()
+    /// 当前选中会话正在生成的消息 id（没有就是 nil）。
+    var streamingMessageID: UUID? {
+        guard let id = selectedID else { return nil }
+        return sessions[id]?.messageID
+    }
+
+    /// 当前选中会话是否正在生成（输入框据此切换发送/停止）。
+    var isStreamingSelected: Bool { streamingMessageID != nil }
+
+    /// 是否还有任何会话在生成。
+    var isStreaming: Bool { !sessions.isEmpty }
+
+    func session(for conversationID: UUID) -> StreamSession? { sessions[conversationID] }
 
     private let settings = ProviderSettingsStore.shared
-    private var streamTask: Task<Void, Never>?
     private var saveTask: Task<Void, Never>?
-    /// 流静默看门狗：负责把「卡死的流」收尾，不让界面永远转圈。
-    private var stallWatchdog: Task<Void, Never>?
+    /// App Nap 豁免的引用计数：并行多条流时不能谁先结束就把断言放掉。
+    private var activityCount = 0
     /// 多久连一个帧都没收到就判定卡死。搜索 / 深度思考阶段虽然没有正文，
     /// 但帧一直在来（搜索进度、思考碎片），所以不会被这条规则误杀。
     private static let streamSilenceTimeout: TimeInterval = 45
@@ -78,6 +95,19 @@ final class ChatStore: ObservableObject {
     /// 副标题：用对话自己的模式，而不是当前设置里的模式。
     var selectedModeLabel: String { selectedProvider.modeLabel }
 
+    private var searchTask: Task<Void, Never>?
+
+    private func scheduleSearchFilter() {
+        searchTask?.cancel()
+        let text = searchText
+        searchTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(140))
+            guard !Task.isCancelled else { return }
+            guard let self, self.activeSearchText != text else { return }
+            self.activeSearchText = text
+        }
+    }
+
     /// 某条对话绑定的模式（兼容没有快照的老存档）。
     private func binding(for index: Int) -> (provider: ProviderKind, model: String) {
         let conversation = conversations[index]
@@ -86,7 +116,7 @@ final class ChatStore: ObservableObject {
 
     /// 侧边栏展示用：按搜索词过滤，再按时间分组。
     var groups: [ConversationGroup] {
-        let keyword = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let keyword = activeSearchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let filtered = conversations.filter { conversation in
             guard !keyword.isEmpty else { return true }
             if conversation.title.lowercased().contains(keyword) { return true }
@@ -123,6 +153,26 @@ final class ChatStore: ObservableObject {
         lastError = nil
     }
 
+    /// 侧栏开关：指定「下一轮」走哪个通道。
+    ///
+    /// 会话的模式本来是创建时快照下来的，所以只改设置里的 `kind` 对已有会话无效。
+    /// 这里连选中会话的快照一起改：下一轮发出去就走新通道（正在跑的流不受影响，
+    /// 它的请求在发送时就已经构造好了）。
+    /// 侧栏开关：切到某个通道 = **用该通道开一条新对话**。
+    ///
+    /// 复用已有的空白会话（`newConversation()` 的逻辑），所以连点几次不会在侧栏
+    /// 堆出一串空的「新对话」；当前会话已经有内容时才会真的新建一条。
+    /// 正在生成的那条流不受影响：每条会话各有自己的 `StreamSession`。
+    @discardableResult
+    func startConversation(with provider: ProviderKind) -> UUID {
+        if settings.kind != provider {
+            // didSet 会持久化并重新读取该通道的 model / 凭据。
+            settings.kind = provider
+        }
+        Perf.log("[provider] 新对话使用 \(provider.rawValue)（model=\(settings.model)）")
+        return newConversation()
+    }
+
     @discardableResult
     func newConversation() -> UUID {
         // 已经有一条空白会话就复用它，避免侧栏堆满空的「新对话」。
@@ -146,6 +196,10 @@ final class ChatStore: ObservableObject {
     }
 
     func delete(_ id: UUID) {
+        // 这条会话如果还在生成，先停掉它（否则网络任务会继续跑、缓冲区悬空）。
+        if sessions[id] != nil {
+            stopStreaming(conversationID: id, reason: nil)
+        }
         conversations.removeAll { $0.id == id }
         if selectedID == id {
             selectedID = conversations.first?.id
@@ -167,7 +221,7 @@ final class ChatStore: ObservableObject {
         let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
 
-        stopStreaming()
+        // 这里**不**停止其它会话的生成：每条会话各有自己的流，互不影响。
 
         let id = newConversation()
         guard let index = conversations.firstIndex(where: { $0.id == id }) else { return }
@@ -228,76 +282,97 @@ final class ChatStore: ObservableObject {
     }
 
     func stopStreaming() {
-        stopStreaming(reason: nil)
+        stopStreaming(conversationID: selectedID, reason: nil)
     }
 
-    /// 停止生成。`reason` 非空表示是「被动中断」（超时 / 通道断开），
-    /// 会写进消息末尾，让用户知道这不是回答正常结束。
-    func stopStreaming(reason: String?) {
-        streamTask?.cancel()
-        streamTask = nil
-        stallWatchdog?.cancel()
-        stallWatchdog = nil
-        let streamed = streamBuffer.finish()
-        // 按「正在生成的那条消息 id」跨会话找，而不是只看当前选中的会话：
-        // 流式期间切到别的对话再按停止，旧写法会在选中的会话里找不到消息，
-        // 已经收到的正文就整段丢了。
-        if let streamingMessageID,
-           let index = conversations.firstIndex(where: { conversation in
-               conversation.messages.contains { $0.id == streamingMessageID }
-           }),
-           let messageIndex = conversations[index].messages.firstIndex(where: { $0.id == streamingMessageID }) {
-            if conversations[index].messages[messageIndex].text.isEmpty {
+    /// 停止指定会话（默认当前会话）的生成。
+    ///
+    /// 每条会话各有自己的 buffer，所以停止一条不会影响其它会话正在跑的流。
+    /// 同步写盘：只在退出流程里用。
+    ///
+    /// 平时的保存是 `Task.detached` 的，进程一退就没了；退出时要把最后的状态真正写到磁盘，
+    /// 否则重开应用会丢掉刚刚那半截回答（甚至整条新会话）。
+    func saveImmediately() {
+        let snapshot = conversations
+        guard let data = try? JSONEncoder().encode(snapshot) else { return }
+        try? data.write(to: fileURL, options: .atomic)
+    }
+
+    /// 停掉所有正在生成的会话（退出前用：把已收到的内容落盘，再让进程结束）。
+    func stopAllStreaming(reason: String?) {
+        for id in Array(sessions.keys) {
+            stopStreaming(conversationID: id, reason: reason)
+        }
+    }
+
+    func stopStreaming(conversationID: UUID?, reason: String?) {
+        guard let id = conversationID ?? selectedID, let session = sessions[id] else { return }
+
+        session.task?.cancel()
+        session.watchdog?.cancel()
+        let streamed = session.buffer.finish()
+
+        if let index = conversations.firstIndex(where: { $0.id == id }),
+           let messageIndex = conversations[index].messages.firstIndex(where: { $0.id == session.messageID }) {
+            let current = conversations[index].messages[messageIndex].text
+            if current.isEmpty {
                 conversations[index].messages[messageIndex].text = streamed
             }
-            // 手动停止时也要保住已经收到的来源 / 思考（finishStreaming 随后会再写一次，无害）。
-            if !streamBuffer.sources.isEmpty {
-                conversations[index].messages[messageIndex].sources = streamBuffer.sources
+            if !session.buffer.sources.isEmpty {
+                conversations[index].messages[messageIndex].sources = session.buffer.sources
             }
-            if !streamBuffer.thinking.isEmpty {
-                conversations[index].messages[messageIndex].thinking = streamBuffer.thinking
+            if !session.buffer.thinking.isEmpty {
+                conversations[index].messages[messageIndex].thinking = session.buffer.thinking
             }
             if let reason {
-                let current = conversations[index].messages[messageIndex].text
-                if current.isEmpty {
+                let text = conversations[index].messages[messageIndex].text
+                if text.isEmpty {
                     conversations[index].messages[messageIndex].text = reason
                     conversations[index].messages[messageIndex].isError = true
                 } else {
-                    conversations[index].messages[messageIndex].text = current + "\n\n[中断] " + reason
+                    // 不再往正文里拼「[中断] …」：单独存，界面渲染成错误卡片。
+                    conversations[index].messages[messageIndex].errorNote = reason
                 }
                 lastError = reason
             }
-            if conversations[index].messages[messageIndex].text.isEmpty {
+            if conversations[index].messages[messageIndex].text
+                .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 conversations[index].messages.remove(at: messageIndex)
             }
         }
-        streamingMessageID = nil
-        isStreaming = false
+
+        StreamLog.note("stop conv=\(id.uuidString.prefix(8)) reason=\(reason ?? "user")"
+            + " chars=\(session.buffer.text.count) frames=\(session.heartbeat.frameCount)")
+        sessions[id] = nil
         endActivity()
         scheduleSave()
     }
 
     /// 看门狗：`StreamHeartbeat` 是「每收到一个 SSE 帧就打一次点」，
     /// 所以它衡量的是「服务端还有没有任何反应」，而不是「有没有正文」。
-    /// 网络黑洞、网页进程被回收、服务端挂住连接不发数据，都会在这里被收尾。
-    private func startStallWatchdog(startedAt: Date) {
-        stallWatchdog?.cancel()
-        stallWatchdog = Task { [weak self] in
+    /// 每条流各有一个心跳，互不干扰（并行时不能用全局心跳，否则一条活着就把另一条的死活盖住了）。
+    private func startStallWatchdog(session: StreamSession, startedAt: Date) {
+        session.watchdog?.cancel()
+        session.watchdog = Task { [weak self, weak session] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(1))
-                guard let self, self.isStreaming else { return }
-                let idle = StreamHeartbeat.shared.idleSeconds(since: startedAt)
+                guard let self, let session, self.sessions[session.conversationID] === session else { return }
+                let idle = session.heartbeat.idleSeconds(since: startedAt)
                 guard idle >= Self.streamSilenceTimeout else { continue }
                 Perf.log(String(format: "[stall] 静默 %.0fs（已收 %d 帧），判定卡死并收尾",
-                                idle, StreamHeartbeat.shared.frameCount))
-                self.stopStreaming(reason: "服务端 \(Int(idle)) 秒没有任何响应，已自动停止（已收到的内容保留）")
+                                idle, session.heartbeat.frameCount))
+                self.stopStreaming(
+                    conversationID: session.conversationID,
+                    reason: "服务端 \(Int(idle)) 秒没有任何响应，已自动停止（已收到的内容保留）"
+                )
                 return
             }
         }
     }
 
     private func beginActivity() {
-        guard activityToken == nil else { return }
+        activityCount += 1
+        guard activityCount == 1, activityToken == nil else { return }
         activityToken = ProcessInfo.processInfo.beginActivity(
             options: [.userInitiated, .idleSystemSleepDisabled, .suddenTerminationDisabled],
             reason: "正在生成回答"
@@ -305,7 +380,8 @@ final class ChatStore: ObservableObject {
     }
 
     private func endActivity() {
-        guard let activityToken else { return }
+        activityCount = max(0, activityCount - 1)
+        guard activityCount == 0, let activityToken else { return }
         ProcessInfo.processInfo.endActivity(activityToken)
         self.activityToken = nil
     }
@@ -340,21 +416,25 @@ final class ChatStore: ObservableObject {
         let assistant = ChatMessage(role: .assistant, text: "")
         conversations[index].messages.append(assistant)
         conversations[index].updatedAt = Date()
-        streamingMessageID = assistant.id
-        isStreaming = true
+
+        let conversationID = conversations[index].id
+        let assistantID = assistant.id
+        let session = StreamSession(conversationID: conversationID, messageID: assistantID)
+        let token = session.token
+        // 心跳跟着这条流走：并行时各算各的。
+        request.heartbeat = session.heartbeat
+
+        sessions[conversationID] = session
         lastError = nil
-        streamBuffer.reset()
-        StreamHeartbeat.shared.reset()
         beginActivity()
         // 先起看门狗再发请求：万一请求阶段就挂住（建会话 / 拿 PoW / 桥接没响应），
         // 同样会被收尾，不会出现「点了发送什么都没发生」。
         let streamStartedAt = Date()
-        startStallWatchdog(startedAt: streamStartedAt)
+        StreamLog.note("start conv=\(conversationID.uuidString.prefix(8))"
+            + " provider=\(bound.provider.rawValue) model=\(bound.model)"
+            + " search=\(request.search) thinking=\(request.thinking)")
+        startStallWatchdog(session: session, startedAt: streamStartedAt)
         Perf.mark("发送-已插入气泡")
-
-        let conversationID = conversations[index].id
-        let assistantID = assistant.id
-        let buffer = streamBuffer
 
         // 关键：网络读取必须真在后台。
         //
@@ -364,7 +444,9 @@ final class ChatStore: ObservableObject {
         // 连 `Task.detached` 里调到它们也会被拉回主线程。
         // 现在默认隔离改成 nonisolated，再加上这一层 detached + 批量回主线程，
         // 主线程只负责把攒好的文本贴到界面上。
-        streamTask = Task.detached(priority: .userInitiated) { [weak self] in
+        session.task = Task.detached(priority: .userInitiated) { [weak self, weak session] in
+            guard let session else { return }
+            let buffer = session.buffer
             var failure: Error?
             let startedAt = Date()
             Perf.stamp("stream task started", since: startedAt)
@@ -372,6 +454,8 @@ final class ChatStore: ObservableObject {
             var pending = ""
             var lastPush = Date.distantPast
             var deltaCount = 0
+            /// 已经推给 UI 的字符数：用来给推送频率分档（不必每帧读主线程上的 buffer）。
+            var pushedChars = 0
 
             do {
                 for try await delta in client.stream(request) {
@@ -382,13 +466,24 @@ final class ChatStore: ObservableObject {
                     }
                     deltaCount += 1
                     pending += delta
+                    session.heartbeat.touch()
 
-                    // 每 80ms 或攒够 400 字才回主线程一次：既逐字显示，又不淹没主线程。
+                    // 回主线程的节奏跟着文本体量自适应：
+                    // - 短回答：16ms（≈60fps），文字连续流出；
+                    // - 8KB 以上：33ms（≈30fps）；
+                    // - 32KB 以上：50ms（≈20fps）。
+                    //
+                    // 每次推送都要重新切块 + 重排最后一段，成本随文本长度线性上升；
+                    // 长回答仍按 60fps 推就是纯浪费（人眼也分辨不出），降频后同样顺滑，
+                    // 主线程占用能降一半以上。
+                    let cadence: TimeInterval = pushedChars > 32_000 ? 0.05
+                        : (pushedChars > 8_000 ? 0.033 : 0.016)
                     let now = Date()
-                    if now.timeIntervalSince(lastPush) >= 0.08 || pending.count >= 400 {
+                    if now.timeIntervalSince(lastPush) >= cadence || pending.count >= 160 {
                         let chunk = pending
                         pending = ""
                         lastPush = now
+                        pushedChars += chunk.count
                         await buffer.push(chunk)
                     }
                 }
@@ -403,34 +498,44 @@ final class ChatStore: ObservableObject {
             }
             Perf.stamp("stream finished (\(deltaCount) deltas)", since: startedAt)
 
-            await self?.finishStreaming(conversationID: conversationID, messageID: assistantID, failure: failure)
+            await self?.finishStreaming(
+                conversationID: conversationID,
+                messageID: assistantID,
+                failure: failure,
+                token: token
+            )
         }
     }
 
-    private func finishStreaming(conversationID: UUID, messageID: UUID, failure: Error?) {
+    private func finishStreaming(conversationID: UUID, messageID: UUID, failure: Error?, token: UUID) {
+        // 迟到的收尾回调（这条流已被停掉、甚至又开了新流）：直接丢弃，绝不碰当前缓冲。
+        guard let session = sessions[conversationID], session.token == token else {
+            Perf.log("[stream] 丢弃过期的收尾回调 conv=\(conversationID.uuidString.prefix(8))")
+            return
+        }
+        StreamLog.note("end conv=\(conversationID.uuidString.prefix(8)) chars=\(session.buffer.text.count)"
+            + " frames=\(session.heartbeat.frameCount)"
+            + " failure=\(failure.map { "\($0)" } ?? "none")")
         defer {
-            streamingMessageID = nil
-            isStreaming = false
-            streamTask = nil
-            stallWatchdog?.cancel()
-            stallWatchdog = nil
+            sessions[conversationID] = nil
+            session.watchdog?.cancel()
             endActivity()
             scheduleSave()
         }
 
-        let streamed = streamBuffer.finish()
-        let collectedSources = streamBuffer.sources
+        let streamed = session.buffer.finish()
+        let collectedSources = session.buffer.sources
 
         guard let index = conversations.firstIndex(where: { $0.id == conversationID }),
               let messageIndex = conversations[index].messages.firstIndex(where: { $0.id == messageID }) else { return }
 
         // 看门狗可能已经先收尾并写下「[中断] …」；这种情况下不要把那段说明覆盖掉。
-        let existing = conversations[index].messages[messageIndex].text
-        if !existing.contains("[中断]") {
+        // 看门狗可能已经先收尾并写下了 errorNote；那种情况下不要把正文覆盖掉。
+        if conversations[index].messages[messageIndex].errorNote == nil {
             conversations[index].messages[messageIndex].text = streamed
         }
         conversations[index].messages[messageIndex].sources = collectedSources.isEmpty ? nil : collectedSources
-        conversations[index].messages[messageIndex].thinking = streamBuffer.thinking.isEmpty ? nil : streamBuffer.thinking
+        conversations[index].messages[messageIndex].thinking = session.buffer.thinking.isEmpty ? nil : session.buffer.thinking
         conversations[index].updatedAt = Date()
 
         if let failure, !(failure is CancellationError) {
@@ -439,17 +544,19 @@ final class ChatStore: ObservableObject {
             let current = conversations[index].messages[messageIndex].text
             // 看门狗已经写过「[中断] …」时，取消动作会让 URLSession 再抛一个
             // URLError.cancelled，这里不能再叠一条说明。
-            let alreadyNoted = current.contains("[中断]")
+            let alreadyNoted = conversations[index].messages[messageIndex].errorNote != nil
             let isCancellation = (failure as? URLError)?.code == .cancelled
             if current.isEmpty {
                 conversations[index].messages[messageIndex].text = description
                 conversations[index].messages[messageIndex].isError = true
             } else if !alreadyNoted && !isCancellation {
-                conversations[index].messages[messageIndex].text = current + "\n\n[中断] " + description
+                conversations[index].messages[messageIndex].errorNote = description
             }
         }
 
-        if conversations[index].messages[messageIndex].text.isEmpty {
+        // 只有空白（含纯换行）的回复不该留下一个空气泡。
+        if conversations[index].messages[messageIndex].text
+            .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             conversations[index].messages.remove(at: messageIndex)
         }
     }
@@ -458,7 +565,16 @@ final class ChatStore: ObservableObject {
 
     private func load() {
         guard let data = try? Data(contentsOf: fileURL) else { return }
-        guard let decoded = try? JSONDecoder().decode([Conversation].self, from: data) else { return }
+        guard let decoded = try? JSONDecoder().decode([Conversation].self, from: data) else {
+            // 存档解析失败：先改名留档再继续。
+            // 否则接下来的 scheduleSave 会直接把它覆盖掉，历史记录就彻底没了。
+            let stamp = Int(Date().timeIntervalSince1970)
+            let backup = fileURL.deletingLastPathComponent()
+                .appendingPathComponent("conversations.corrupt-\(stamp).json")
+            try? FileManager.default.moveItem(at: fileURL, to: backup)
+            Perf.log("[store] 存档解析失败，已备份为 \(backup.lastPathComponent)")
+            return
+        }
         var migrated = decoded
         var touched = false
 
@@ -470,6 +586,18 @@ final class ChatStore: ObservableObject {
                 migrated[index].model = settings.model
             }
             touched = true
+        }
+
+        // 旧版本把「[中断] …」直接拼在正文末尾（红色文字、没有容器）。
+        // 拆到独立的 `errorNote`，界面就能把它渲染成错误卡片。
+        for ci in migrated.indices {
+            for mi in migrated[ci].messages.indices
+            where migrated[ci].messages[mi].text.contains("\n\n[中断] ") {
+                let parts = migrated[ci].messages[mi].text.components(separatedBy: "\n\n[中断] ")
+                migrated[ci].messages[mi].text = parts[0]
+                migrated[ci].messages[mi].errorNote = parts.dropFirst().joined(separator: "；")
+                touched = true
+            }
         }
 
         // 旧版本把思考以 `> 思考：` 引用块混在正文里，会污染消息本体；
@@ -538,14 +666,23 @@ final class StreamingBuffer: ObservableObject {
 
     private var carry = ""
     private var inThinking = false
+    /// 思考文本的待发布缓冲。
+    ///
+    /// 思考输出比正文密得多（每秒几十个 chunk），逐帧推送会让思考组件反复重排。
+    /// 这里最多每 200ms 发布一次——人眼读思考文字根本分辨不出 12Hz 和 5Hz，
+    /// 但主线程的开销差了一倍多。
+    private var thinkingPending = ""
+    private var lastThinkingFlush = Date.distantPast
 
     func reset() {
         text = ""
         sources = []
         thinking = ""
+        thinkingPending = ""
         thinkingActive = false
         carry = ""
         inThinking = false
+        lastThinkingFlush = .distantPast
     }
 
     /// 便于气泡侧判断是否要渲染思考区。
@@ -559,11 +696,11 @@ final class StreamingBuffer: ObservableObject {
         scan: while true {
             // 找最早的标记起始（所有标记都以记录分隔符开头）。
             guard let start = remaining.range(of: StreamMarkers.escape) else {
-                if inThinking { thinking += remaining } else { output += remaining }
+                if inThinking { thinkingPending += remaining } else { output += remaining }
                 break
             }
             let head = String(remaining[remaining.startIndex..<start.lowerBound])
-            if inThinking { thinking += head } else { output += head }
+            if inThinking { thinkingPending += head } else { output += head }
 
             // 依次尝试匹配三种完整标记。
             let rest = String(remaining[start.lowerBound...])
@@ -596,11 +733,29 @@ final class StreamingBuffer: ObservableObject {
             break
         }
 
+        flushThinking(force: false)
         if !output.isEmpty { text += output }
+    }
+
+    /// 把待发布的思考文本按节流推到 UI；`force` 用于流结束。
+    ///
+    /// 第一段思考无条件立刻发布（否则「正在思考」会多停留 200ms），
+    /// 之后最多 5 次/秒。
+    private func flushThinking(force: Bool) {
+        guard thinkingPending != thinking else { return }
+        if !force, !thinking.isEmpty {
+            let now = Date()
+            guard now.timeIntervalSince(lastThinkingFlush) >= 0.2 else { return }
+            lastThinkingFlush = now
+        } else {
+            lastThinkingFlush = Date()
+        }
+        thinking = thinkingPending
     }
 
     /// 收尾：把余量并入并返回完整文本。
     func finish() -> String {
+        flushThinking(force: true)
         if !carry.isEmpty {
             // 极端情况：流中断导致片段一直没闭合。含控制符的按元数据丢弃，
             // 不显示乱码；不含的（几乎不可能出现）并回正文。
@@ -618,5 +773,27 @@ final class StreamingBuffer: ObservableObject {
               !sources.contains(where: { $0.url == source.url }) else { return }
         sources.append(source)
         sources.sort { $0.index < $1.index }
+    }
+}
+
+/// 一条会话的流式上下文：缓冲、心跳、任务、看门狗都跟着会话走，
+/// 这样多条会话可以同时生成，互不干扰。
+@MainActor
+final class StreamSession {
+
+    let conversationID: UUID
+    let messageID: UUID
+    let buffer = StreamingBuffer()
+    let heartbeat = StreamHeartbeat()
+
+    /// 这条流的唯一标识：用来丢掉「上一代同会话流」迟到的收尾回调。
+    let token = UUID()
+
+    var task: Task<Void, Never>?
+    var watchdog: Task<Void, Never>?
+
+    init(conversationID: UUID, messageID: UUID) {
+        self.conversationID = conversationID
+        self.messageID = messageID
     }
 }

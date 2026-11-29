@@ -49,7 +49,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         )
     }
 
+    /// 更新流程自己发起的退出：不要再弹「仍在进行的对话」确认框。
+    static var suppressQuitPrompt = false
+
+    /// 启动时刻：用于忽略「刚打开就收到的退出请求」。
+    private var launchDate = Date()
+    /// 本次退出是否已经确认过（避免同一次退出弹两次）。
+    private var didConfirmQuit = false
+    /// 弹窗正在显示（防止重复弹窗）。
+    private var isPromptingQuit = false
+
     func applicationDidFinishLaunching(_ notification: Notification) {
+        launchDate = Date()
         Diag.load()
         // 抓包凭据历史上是明文存在 UserDefaults 里的：启动时统一搬进钥匙串并清掉明文。
         WebCaptureStore.migrateAll()
@@ -149,6 +160,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
+        // 启动后静默检查一次更新（不弹窗，只在设置里显示结果）。
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(8))
+            await UpdateChecker.shared.check(userInitiated: false)
+        }
+
         // 诊断用：`SWIFTAI_AUTOSEND="你好"` 启动后自动发一条，方便在无人值守时复现卡顿。
         if let text = Diag.value("SWIFTAI_AUTOSEND") {
             let delay = Double(Diag.value("SWIFTAI_AUTOSEND_DELAY") ?? "") ?? 1.5
@@ -163,6 +180,68 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// 关掉窗口不退出：⌥Space 浮层仍然可用，点 Dock 图标能再把窗口叫回来。
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         false
+    }
+
+    /// 退出前确认：还有对话在流式生成时，先提醒一次。
+    ///
+    /// 流传输是进程内的网络任务，退出即断，重开也接不回来（已收到的部分会随
+    /// 上一次自动保存留在存档里，但剩下的永远不会再来）。所以这里挡一次，
+    /// 让用户自己决定是等它写完还是直接中断。
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if Self.suppressQuitPrompt { return .terminateNow }
+
+        let store = ChatStore.shared
+        Perf.log("[quit] streaming=\(store.isStreaming) sessions=\(store.sessions.count)")
+
+        // 已经确认过一次（或一次退出里被重复询问）：不再拦，也不再弹第二次。
+        guard !didConfirmQuit, !isPromptingQuit else { return .terminateNow }
+
+        // 刚启动就收到的退出请求（系统重启应用 / 更新后的 relaunch）不拦——
+        // 那时根本没有用户发起的对话，弹窗只会让人以为「一打开就报错」。
+        guard Date().timeIntervalSince(launchDate) > 3 else { return .terminateNow }
+
+        guard store.isStreaming else { return .terminateNow }
+
+        let count = store.sessions.count
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        // 用系统自带的警告图标，不用应用图标。
+        alert.icon = NSImage(named: NSImage.cautionName)
+        alert.messageText = count > 1 ? "仍在进行的对话（\(count) 条）" : "仍在进行的对话"
+        alert.informativeText = "如果关闭 SwiftAI，当前进行的流传输将会中断并不再恢复。"
+        alert.addButton(withTitle: "取消")
+        alert.addButton(withTitle: "仍然退出")
+
+        isPromptingQuit = true
+        let finish: (Bool) -> Void = { proceed in
+            self.isPromptingQuit = false
+            if proceed {
+                self.didConfirmQuit = true
+                // 先把已收到的内容写回消息并落盘，再让进程退出；
+                // 这样重开应用不会看到一条半截却「还在生成」的记录。
+                store.stopAllStreaming(reason: "退出应用，流传输已中断")
+                // 异步保存来不及跑完，这里同步落一次盘。
+                store.saveImmediately()
+            }
+            NSApp.reply(toApplicationShouldTerminate: proceed)
+        }
+
+        // 弹窗贴在主窗口上，而不是飘在屏幕中央。
+        if let window = NSApp.keyWindow ?? NSApp.mainWindow, window.isVisible {
+            alert.beginSheetModal(for: window) { response in
+                finish(response == .alertSecondButtonReturn)
+            }
+            return .terminateLater
+        }
+
+        isPromptingQuit = false
+        let proceed = alert.runModal() == .alertSecondButtonReturn
+        if proceed {
+            didConfirmQuit = true
+            store.stopAllStreaming(reason: "退出应用，流传输已中断")
+            store.saveImmediately()
+        }
+        return proceed ? .terminateNow : .terminateCancel
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
