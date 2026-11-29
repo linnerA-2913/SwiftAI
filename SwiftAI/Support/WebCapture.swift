@@ -118,27 +118,143 @@ struct CapturedSession: Codable {
     }
 }
 
-/// 把截获到的登录态存起来（UserDefaults；里面含凭据，所以同时把 Bearer/Cookie 写进 Keychain 由设置层处理）。
+/// 截获登录态的持久化。
+///
+/// **拆分存放**：凭据类字段（`Authorization` / `Cookie` / 风控头 / 请求体模板）
+/// 全部进钥匙串，`UserDefaults` 只留 `model` / `path` / `capturedAt` 这类非敏感元数据。
+///
+/// 之前整条 `CapturedSession` 直接写进 `UserDefaults`，等于把同一份 Bearer
+/// 一边加密存在钥匙串、一边明文摊在 `~/Library/Preferences/com.rayxu.SwiftAI.plist`
+/// 里（0600 权限挡不住同用户下的其它进程，也会被备份/云盘同步带走）。
 enum WebCaptureStore {
 
     private static let defaults = UserDefaults.standard
 
-    private static func key(for kind: ProviderKind) -> String {
+    /// 非敏感元数据（明文）。
+    private static func metaKey(for kind: ProviderKind) -> String {
+        "captured.meta.\(kind.rawValue)"
+    }
+
+    /// 旧版本整条 blob 的键：只为迁移而存在，迁移完立刻删除。
+    private static func legacyKey(for kind: ProviderKind) -> String {
         "captured.\(kind.rawValue)"
     }
 
+    /// 钥匙串 account：`capture.<kind>`（service 与其它凭据一致，复用同一次 ACL 授权）。
+    private static func keychainAccount(for kind: ProviderKind) -> String {
+        "capture.\(kind.rawValue)"
+    }
+
+    /// 元数据。
+    private struct Meta: Codable {
+        var model: String?
+        var path: String?
+        var capturedAt: Date
+    }
+
+    /// 凭据部分：整条编码后作为**一个**钥匙串条目存，
+    /// 避免一次读取触发多次 ACL 校验。
+    private struct Secrets: Codable {
+        var authorization: String
+        var cookie: String
+        var headers: [String: String]
+        var body: String?
+    }
+
     static func save(_ session: CapturedSession, for kind: ProviderKind) {
-        guard let data = try? JSONEncoder().encode(session) else { return }
-        defaults.set(data, forKey: key(for: kind))
+        let meta = Meta(model: session.model, path: session.path, capturedAt: session.capturedAt)
+        if let data = try? JSONEncoder().encode(meta) {
+            defaults.set(data, forKey: metaKey(for: kind))
+        }
+
+        let secrets = Secrets(
+            authorization: session.authorization,
+            cookie: session.cookie,
+            headers: session.headers,
+            body: session.body
+        )
+        if let data = try? JSONEncoder().encode(secrets),
+           let json = String(data: data, encoding: .utf8) {
+            Keychain.set(json, for: keychainAccount(for: kind))
+        }
+
+        // 旧格式（含明文凭据）用完即删。
+        defaults.removeObject(forKey: legacyKey(for: kind))
     }
 
     static func load(for kind: ProviderKind) -> CapturedSession? {
-        guard let data = defaults.data(forKey: key(for: kind)) else { return nil }
-        return try? JSONDecoder().decode(CapturedSession.self, from: data)
+        if let meta = meta(for: kind), let secrets = secrets(for: kind) {
+            return CapturedSession(
+                authorization: secrets.authorization,
+                cookie: secrets.cookie,
+                headers: secrets.headers,
+                model: meta.model,
+                path: meta.path,
+                body: secrets.body,
+                capturedAt: meta.capturedAt
+            )
+        }
+        // 老版本只写过合并 blob：读出来当场拆库并清掉明文。
+        guard let legacy = legacySession(for: kind) else { return nil }
+        save(legacy, for: kind)
+        Perf.log("[capture] 已把 \(kind.rawValue) 的凭据迁移进钥匙串")
+        return legacy
+    }
+
+    /// 启动时把所有服务商的旧格式（明文）条目一次性迁走。
+    ///
+    /// `load` 是按需触发的，若只迁当前选中的服务商，其它服务商的明文会一直留着；
+    /// 这里主动扫一遍，迁完即删明文。
+    static func migrateAll() {
+        for kind in ProviderKind.allCases {
+            if defaults.data(forKey: legacyKey(for: kind)) != nil {
+                _ = load(for: kind)
+            }
+            // 诊断：确认「钥匙串回读」这条路是通的（headers 个数 / 模板是否存在）。
+            if Perf.enabled, defaults.data(forKey: metaKey(for: kind)) != nil {
+                let session = load(for: kind)
+                Perf.log("[capture] \(kind.rawValue) 钥匙串回读 headers=\(session?.extraHeaders.count ?? -1)"
+                    + " template=\(session?.body == nil ? "无" : "有")")
+            }
+        }
+    }
+
+    /// 老 bundle id（SiriAIOverlay）的域里也可能躺着明文抓包数据。
+    /// 扫到就搬进钥匙串并从前一个域里删掉，免得旧域里一直留着一份 Bearer。
+    static func migrateLegacyDomain() {
+        guard let legacy = UserDefaults(suiteName: "com.rayxu.SiriAIOverlay") else { return }
+        for kind in ProviderKind.allCases {
+            guard let data = legacy.data(forKey: legacyKey(for: kind)),
+                  let session = try? JSONDecoder().decode(CapturedSession.self, from: data) else { continue }
+            save(session, for: kind)
+            legacy.removeObject(forKey: legacyKey(for: kind))
+            Perf.log("[capture] 已清理旧域中 \(kind.rawValue) 的明文抓包数据")
+        }
+        legacy.synchronize()
     }
 
     static func clear(for kind: ProviderKind) {
-        defaults.removeObject(forKey: key(for: kind))
+        defaults.removeObject(forKey: metaKey(for: kind))
+        defaults.removeObject(forKey: legacyKey(for: kind))
+        Keychain.delete(keychainAccount(for: kind))
+    }
+
+    // MARK: - 拆包
+
+    private static func meta(for kind: ProviderKind) -> Meta? {
+        guard let data = defaults.data(forKey: metaKey(for: kind)) else { return nil }
+        return try? JSONDecoder().decode(Meta.self, from: data)
+    }
+
+    private static func secrets(for kind: ProviderKind) -> Secrets? {
+        guard let json = Keychain.get(keychainAccount(for: kind)),
+              let data = json.data(using: .utf8) else { return nil }
+        return try? JSONDecoder().decode(Secrets.self, from: data)
+    }
+
+    private static func legacySession(for kind: ProviderKind) -> CapturedSession? {
+        guard let data = defaults.data(forKey: legacyKey(for: kind)) else { return nil }
+        return try? JSONDecoder().decode(CapturedSession.self, from: data)
     }
 }
 

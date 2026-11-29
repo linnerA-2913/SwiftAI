@@ -51,6 +51,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         Diag.load()
+        // 抓包凭据历史上是明文存在 UserDefaults 里的：启动时统一搬进钥匙串并清掉明文。
+        WebCaptureStore.migrateAll()
+        WebCaptureStore.migrateLegacyDomain()
         // 建任何 WKWebView 之前先搬旧的网站数据，内置浏览器的登录态才不会丢。
         LegacyMigration.migrateWebStore()
         NSApp.setActivationPolicy(.regular)
@@ -74,7 +77,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let ps = ProviderSettingsStore.shared
             let cred = ps.token.isEmpty ? "空" : "已读(\(ps.token.count)字符)"
             let cookie = ps.cookies.isEmpty ? "无" : "有(\(ps.cookies.count)字符)"
-            Perf.log("[SwiftAI] provider=\(ps.kind.rawValue) model=\(ps.model) token=\(cred) cookies=\(cookie) thinking=\(ps.thinking) search=\(ps.search)")
+            // capture：抓包模板还在不在（凭据已搬进钥匙串，这里只报「有几个头 / 有无模板」）。
+            let captured = WebCaptureStore.load(for: ps.kind)
+            let capture = "extra=\(captured?.extraHeaders.count ?? 0)头 template=\(captured?.body == nil ? "无" : "有")"
+            Perf.log("[SwiftAI] provider=\(ps.kind.rawValue) model=\(ps.model) token=\(cred) cookies=\(cookie) \(capture) thinking=\(ps.thinking) search=\(ps.search)")
             if !Perf.enabled { print("[SwiftAI] provider=\(ps.kind.rawValue) model=\(ps.model) token=\(cred)") }
         }
 
