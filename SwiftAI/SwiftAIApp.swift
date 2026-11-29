@@ -14,6 +14,28 @@ struct SwiftAIApp: App {
                 .frame(width: 560, height: 620)
         }
         .commands {
+            // 软件更新：放在「关于 SwiftAI」下面，和系统的检查更新位置一致。
+            CommandGroup(after: .appInfo) {
+                Button("检查更新…") {
+                    Task { @MainActor in
+                        await UpdateChecker.shared.check()
+                        guard let release = UpdateChecker.shared.availableRelease else { return }
+                        let alert = NSAlert()
+                        alert.alertStyle = .informational
+                        alert.icon = NSImage(named: NSImage.applicationIconName)
+                        alert.messageText = "发现新版本 \(release.version)"
+                        alert.informativeText = "当前版本 \(UpdateChecker.shared.displayVersion)。"
+                            + "下载后会替换 /Applications/SwiftAI.app 并自动重启。"
+                        alert.addButton(withTitle: "下载并安装")
+                        alert.addButton(withTitle: "稍后")
+                        if alert.runModal() == .alertFirstButtonReturn {
+                            await UpdateChecker.shared.downloadAndInstall(release)
+                        }
+                    }
+                }
+                Divider()
+            }
+
             CommandGroup(replacing: .newItem) {
                 Button("新建对话") {
                     ChatStore.shared.newConversation()
