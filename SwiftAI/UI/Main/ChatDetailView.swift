@@ -281,18 +281,30 @@ struct ChatDetailView: View {
     private var emptyState: some View {
         VStack(spacing: 0) {
             Spacer()
-            ZStack {
-                Circle()
-                    .fill(Color.primary.opacity(0.045))
-                    .frame(width: 116, height: 116)
-                Text("S")
-                    .font(.system(size: 60, weight: .semibold, design: .rounded))
+            // 空状态用 App 图标里的那只燕子（模板图 → 跟随深浅色，透明度压到很轻）。
+            if let mark = Self.emptyMark {
+                Image(nsImage: mark)
+                    .resizable()
+                    .renderingMode(.template)
+                    .interpolation(.high)
+                    .aspectRatio(contentMode: .fit)
+                    .frame(width: 132, height: 132)
                     .foregroundStyle(Color.primary.opacity(0.075))
+                    .accessibilityHidden(true)
             }
             Spacer()
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
+
+    /// 空状态水印：资源只读一次。
+    private static let emptyMark: NSImage? = {
+        guard let url = Bundle.main.url(forResource: "swallow-mark", withExtension: "png") else {
+            Perf.log("[empty] 缺少 swallow-mark.png")
+            return nil
+        }
+        return NSImage(contentsOf: url)
+    }()
 
     // MARK: - 底部
 
